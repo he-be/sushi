@@ -219,7 +219,18 @@ pub fn handleChatCompletions(
                     allocator.free(instruction);
                     return err;
                 };
-                if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
+                // The schema rides on the last user turn when there is one: it changes per request far more often
+                // than the system prompt, and in the system prompt it splits every request's prefix there, so a long
+                // fixed system prompt is never restored from the prefix cache across schemas.
+                const last = messages.items.len -| 1;
+                if (messages.items.len > 0 and std.mem.eql(u8, messages.items[last].role, "user") and messages.items[last].content.len > 0 and messages.items[last].media_parts == null and messages.items[last].images == null) {
+                    const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[last].content, instruction });
+                    rf_allocs.append(allocator, combined) catch |err| {
+                        allocator.free(combined);
+                        return err;
+                    };
+                    messages.items[last].content = combined;
+                } else if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
                     const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, instruction });
                     rf_allocs.append(allocator, combined) catch |err| {
                         allocator.free(combined);
