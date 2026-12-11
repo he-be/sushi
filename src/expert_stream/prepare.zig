@@ -10,6 +10,7 @@ const fill_marks = @import("../fill_marks.zig");
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const io_mod = @import("../expert_io.zig");
+const expert_stats = @import("../expert_stats.zig");
 const quant = @import("../expert_quant.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const cache_mod = @import("cache.zig");
@@ -434,7 +435,9 @@ pub fn PrepareFor(comptime Deps: type) type {
             var clock = Clock.init();
             try pool.submit(self.fds, &plan);
             const outcome = pool.join();
+            if (benchFillDelayNs()) |d| busyWait(d);
             const elapsed = clock.lap();
+            expert_stats.recordFill(plan.jobs.len, elapsed);
             self.fill_ns_total += elapsed;
             self.layers[layer_index].stats.fill_ns += elapsed;
             self.layers[layer_index].stats.fill_wait_ns += elapsed;
@@ -1046,4 +1049,24 @@ pub fn PrepareFor(comptime Deps: type) type {
             };
         }
     };
+}
+
+/// Bench: `SUSHI_BENCH_FILL_DELAY_US` adds this much busy wait after every synchronous fill (how much the SSD wait
+/// costs a token, measured by slowing it on purpose).
+var bench_fill_delay: ?u64 = null;
+var bench_fill_delay_read = false;
+fn benchFillDelayNs() ?u64 {
+    if (!bench_fill_delay_read) {
+        bench_fill_delay_read = true;
+        if (std.c.getenv("SUSHI_BENCH_FILL_DELAY_US")) |raw| {
+            const us = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0;
+            if (us > 0) bench_fill_delay = us * 1000;
+        }
+    }
+    return bench_fill_delay;
+}
+fn busyWait(ns: u64) void {
+    var c = Clock.init();
+    var spent: u64 = 0;
+    while (spent < ns) spent += c.lap();
 }

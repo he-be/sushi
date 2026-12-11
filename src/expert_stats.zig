@@ -18,11 +18,16 @@ pub const Snapshot = struct {
     /// Bytes the forwards waited on the SSD for, and the time they waited.
     fill_bytes: u64 = 0,
     fill_ns: u64 = 0,
+    /// Inference-thread wall time blocked on those fills (differs from fill_ns where a fill overlaps GPU work).
+    fill_wait_ns: u64 = 0,
     /// Every byte the expert engines read from the SSD, the prefetcher's reads ahead of need included.
     ssd_read_bytes: u64 = 0,
+    rows: u64 = 0,
+    mirror_reads: u64 = 0,
+    mirror_bytes: u64 = 0,
 };
 
-pub const Forward = struct { wall_ns: u64, routes: u64, hits: u64, fill_bytes: u64, fill_ns: u64, ssd_read_bytes: u64 };
+pub const Forward = struct { wall_ns: u64, routes: u64, hits: u64, fill_bytes: u64, fill_ns: u64, ssd_read_bytes: u64, fill_wait_ns: u64 = 0, rows: u64 = 0 };
 
 const Counter = std.atomic.Value(u64);
 
@@ -35,6 +40,8 @@ pub const Stats = struct {
     hits: Counter = .init(0),
     fill_bytes: Counter = .init(0),
     fill_ns: Counter = .init(0),
+    fill_wait_ns: Counter = .init(0),
+    rows: Counter = .init(0),
     ssd_read_bytes: Counter = .init(0),
 
     /// An engine came up holding `cache_bytes` of expert slots, or (`up` false) went away with them.
@@ -55,17 +62,38 @@ pub const Stats = struct {
         _ = self.hits.fetchAdd(f.hits, .monotonic);
         _ = self.fill_bytes.fetchAdd(f.fill_bytes, .monotonic);
         _ = self.fill_ns.fetchAdd(f.fill_ns, .monotonic);
+        _ = self.fill_wait_ns.fetchAdd(f.fill_wait_ns, .monotonic);
+        _ = self.rows.fetchAdd(f.rows, .monotonic);
         _ = self.ssd_read_bytes.fetchAdd(f.ssd_read_bytes, .monotonic);
     }
 
     pub fn snapshot(self: *const Stats) Snapshot {
         var s: Snapshot = .{};
-        inline for (@typeInfo(Snapshot).@"struct".field_names) |name| @field(s, name) = @field(self, name).load(.monotonic);
+        inline for (@typeInfo(Snapshot).@"struct".field_names) |name| {
+            if (comptime std.mem.startsWith(u8, name, "mirror_")) continue;
+            @field(s, name) = @field(self, name).load(.monotonic);
+        }
+        if (mirror_hook) |h| {
+            s.mirror_reads = h.reads.load(.monotonic);
+            s.mirror_bytes = h.bytes.load(.monotonic);
+        }
         return s;
     }
 };
 
 pub var process: Stats = .{};
+pub const MirrorHook = struct { reads: *std.atomic.Value(u64), bytes: *std.atomic.Value(u64) };
+pub var mirror_hook: ?MirrorHook = null;
+/// Bench: synchronous fills by job count (1, 2, 3-4, 5-8, 9-16, 17-32, 33+), and their jobs.
+pub var fill_hist: [7]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0), .init(0), .init(0), .init(0) };
+pub var fill_hist_jobs: [7]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0), .init(0), .init(0), .init(0) };
+pub var fill_hist_ns: [7]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0), .init(0), .init(0), .init(0) };
+pub fn recordFill(jobs: usize, ns: u64) void {
+    const b: usize = if (jobs <= 1) 0 else if (jobs == 2) 1 else if (jobs <= 4) 2 else if (jobs <= 8) 3 else if (jobs <= 16) 4 else if (jobs <= 32) 5 else 6;
+    _ = fill_hist[b].fetchAdd(1, .monotonic);
+    _ = fill_hist_jobs[b].fetchAdd(jobs, .monotonic);
+    _ = fill_hist_ns[b].fetchAdd(ns, .monotonic);
+}
 
 const counters = .{
     .{ "forwards", "sushi:expert_stream_forwards_total", "Forwards run by a model that streams experts from the SSD" },
@@ -92,6 +120,7 @@ pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
 pub fn writeJson(snap: Snapshot, w: *std.Io.Writer) !void {
     try w.writeAll("\"expert_stream\":{");
     inline for (@typeInfo(Snapshot).@"struct".field_names, 0..) |name, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", name, @field(snap, name) });
+    for (0..7) |b| try w.print(",\"fh{d}_n\":{d},\"fh{d}_jobs\":{d},\"fh{d}_ns\":{d}", .{ b, fill_hist[b].load(.monotonic), b, fill_hist_jobs[b].load(.monotonic), b, fill_hist_ns[b].load(.monotonic) });
     try w.writeAll("}");
 }
 
