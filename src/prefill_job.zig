@@ -122,6 +122,8 @@ pub const PrefillJob = struct {
     ssm_cp_stride: usize,
     cp_grid: usize,
     ssm_cp_offset: usize,
+    /// `InitOptions.turn_checkpoint_abs` where this prefill can take it, else 0.
+    turn_cp_abs: usize,
     cp_thin: trunk.ThinPolicy,
     mtp_active: bool,
     dflash_active: bool,
@@ -394,6 +396,13 @@ pub const PrefillJob = struct {
         else
             prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, arch_config.TokenLookup.from(Tokenizer, tok), prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
         const loop_end = prefix_len - snapshot_backoff;
+        // The last turn's start, taken like a grid point: only where the grid itself is live and only strictly inside
+        // the loop (a point at its end is the end-of-prefix one the loop already takes).
+        const turn_cp_abs: usize = if (want_ssm_cp and cp_grid > 0 and arch_request == null and
+            options.turn_checkpoint_abs > ssm_cp_offset and options.turn_checkpoint_abs < ssm_cp_offset + loop_end)
+            options.turn_checkpoint_abs
+        else
+            0;
         // Vision prompts chunk like text (issue #197) — the splice offset
         // below keeps the row scatter chunk-exact. Kill switch restores
         // the whole-prompt forward only on non-static-bill loads (`static_prefill_chunk == 0`).
@@ -484,6 +493,7 @@ pub const PrefillJob = struct {
             .ssm_cp_stride = ssm_cp_stride,
             .cp_grid = cp_grid,
             .ssm_cp_offset = ssm_cp_offset,
+            .turn_cp_abs = turn_cp_abs,
             .cp_thin = cp_thin,
             .mtp_active = mtp_active,
             .dflash_active = dflash_active,
@@ -511,6 +521,19 @@ pub const PrefillJob = struct {
     /// Forwards the next chunk of the prefix, at most `cap` rows of it (0 = its own width: the load's width beside
     /// a decoding request, `ModelConfig.interleave_prefill_chunk`). `.done` once the prefix is in and its end
     /// point is taken.
+    /// A chunk from `pos` to `end` (relative) ends at the last turn's start instead when that lies inside it.
+    fn cutAtTurn(self: *const PrefillJob, pos: usize, end: usize) usize {
+        if (self.turn_cp_abs == 0) return end;
+        const t = self.turn_cp_abs - self.ssm_cp_offset;
+        return if (t > pos and t < end) t else end;
+    }
+
+    /// Does a chunk ending at ABSOLUTE `abs_end` take a restore point: the grid's, or the last turn's start.
+    fn pointAt(self: *const PrefillJob, abs_end: usize) bool {
+        if (!self.want_ssm_cp or self.cp_grid == 0) return false;
+        return abs_end % self.cp_grid == 0 or (self.turn_cp_abs != 0 and abs_end == self.turn_cp_abs);
+    }
+
     pub fn step(self: *PrefillJob, cap: usize) !Step {
         std.debug.assert(self.phase != .finished and self.phase != .failed);
         errdefer self.phase = .failed;
@@ -619,12 +642,12 @@ pub const PrefillJob = struct {
         const end = if (self.arch_request != null)
             prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
-            prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
+            self.cutAtTurn(self.pos, prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive));
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
             const ahead_end = if (end < self.loop_end)
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+                self.cutAtTurn(end, prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive))
             else
                 self.prompt_ids.len;
             ctx.ahead_ids = self.ids_i32[end..ahead_end];
@@ -632,7 +655,7 @@ pub const PrefillJob = struct {
             // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
             const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
             ctx.ahead_min_rows = if (options.skip_unread_tails and end < self.loop_end) @min(ahead_end - end, floor) else 0;
-            ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
+            ctx.holds_point = self.pointAt(end + self.ssm_cp_offset);
         }
         defer ctx.ahead_ids = &.{};
         defer ctx.prefill_rest = 0;
@@ -762,7 +785,7 @@ pub const PrefillJob = struct {
         // are realized; the snapshot is just a refcount-share of the
         // already-resident state.
         const abs_end_for_cp2 = end + self.ssm_cp_offset;
-        if (self.want_ssm_cp and self.cp_grid > 0 and abs_end_for_cp2 % self.cp_grid == 0 and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
+        if (self.pointAt(abs_end_for_cp2) and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
             const cp = try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
             self.ssm_checkpoints.append(allocator, cp) catch |e| {
                 var doomed = cp;

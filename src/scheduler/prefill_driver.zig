@@ -1246,6 +1246,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .ssm_checkpoint_stride = cp_stride,
                     .ssm_checkpoint_max = cp_max,
                     .ssm_checkpoint_pos_offset = hot_matched,
+                    .turn_checkpoint_abs = if (slot.model.prefix_cache != null and cp_stride > 0) lastTurnStart(slot.full_prompt, hot_matched, slot.model.tokenizer.?.specialTokenId(prefix_cache_mod.RING_MARK_TOKEN)) else 0,
                     .vision_rows_before = if (slot.vision_embeddings.* != null) sp.vision_consumed - sp.vision_skipped else 0,
                     .pinned_prefill_chunk = req_prefill_chunk,
                     .dflash_ctx_restored = dflash_pass,
@@ -1699,4 +1700,35 @@ test "prefill_driver: early cancel aborts restore, encode, and plan but lets chu
     }
     try testing.expect(!shouldAbortEarlyOnCancel(.chunks, true));
     try testing.expect(!shouldAbortEarlyOnCancel(.chunks, false));
+}
+
+/// A restore point at the last turn pays one more forward on this prefill: worth it only when it saves this many.
+const TURN_CHECKPOINT_MIN_GAIN: usize = 64;
+
+/// Where the prompt's last turn starts (its `<|im_start|>`, the one before the generation prompt's), when that
+/// lies at least `TURN_CHECKPOINT_MIN_GAIN` past what the prefix cache restored; else 0.
+pub fn lastTurnStart(prompt: []const u32, restored: usize, im_start: ?u32) usize {
+    const mark = im_start orelse return 0;
+    var seen: usize = 0;
+    var i = prompt.len;
+    while (i > 0) {
+        i -= 1;
+        if (prompt[i] != mark) continue;
+        seen += 1;
+        if (seen == 2) return if (i >= restored + TURN_CHECKPOINT_MIN_GAIN) i else 0;
+    }
+    return 0;
+}
+
+test "lastTurnStart: the start of the turn before the generation prompt, past what was restored" {
+    const S: u32 = 7;
+    // system(0..100) user(100..150) assistant header(150..)
+    var p: [160]u32 = @splat(1);
+    p[0] = S;
+    p[100] = S;
+    p[150] = S;
+    try std.testing.expectEqual(@as(usize, 100), lastTurnStart(&p, 0, S));
+    try std.testing.expectEqual(@as(usize, 0), lastTurnStart(&p, 60, S)); // gains < 64
+    try std.testing.expectEqual(@as(usize, 0), lastTurnStart(&p, 0, null));
+    try std.testing.expectEqual(@as(usize, 0), lastTurnStart(p[0..120], 0, S)); // one mark below the end: index 0 < 64
 }
