@@ -414,11 +414,18 @@ pub const Engine = struct {
         const fds = try allocator.alloc(std.c.fd_t, engine.store.fileCount());
         for (fds, 0..) |*fd, i| fd.* = engine.store.fdAt(i);
         engine.fds = fds;
+        const readers_override: usize = blk: {
+            const raw = std.c.getenv("SUSHI_BENCH_READERS") orelse break :blk 0;
+            break :blk std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
+        };
+        const io_workers = if (readers_override > 0 and opts.io_workers == prefetch_mod.SERVE_FILL_WORKERS) @min(readers_override, 32) else opts.io_workers;
+        if (readers_override > 0) log.info("[expert-stream] bench readers={d} (bill keeps {d})\n", .{ io_workers, opts.io_workers });
         engine.io_pool = try io_mod.FillPool.create(allocator, .{
-            .workers = opts.io_workers,
+            .workers = io_workers,
             .bounce_cap = opts.bounce_size,
             .coalesce_max = COALESCE_MAX,
         });
+        if (std.c.getenv("SUSHI_MIRROR_DIR")) |mirror_raw| benchMirror(allocator, engine.io_pool.?, fds, std.mem.span(mirror_raw));
         const before_fallback = io_mod.fallback_imports.load(.monotonic);
         const layers = try allocator.alloc(LayerState, geometry.layers);
         for (layers) |*layer| layer.* = .{ .cache = GroupCache.empty(allocator) };
@@ -723,7 +730,9 @@ pub const Engine = struct {
             .route_full = self.route_full,
             .probe = self.route_full.x_wait_ns + self.route_linear.x_wait_ns > 0,
         };
+        var fill_wait_ns: u64 = 0;
         for (self.layers) |layer| {
+            fill_wait_ns += layer.stats.fill_wait_ns;
             acc.fill_bytes += layer.stats.fill_bytes;
             acc.route_ns += layer.stats.host_sync_ns;
             acc.fill_ns += layer.stats.fill_ns;
@@ -735,7 +744,7 @@ pub const Engine = struct {
         }
         self.last = acc;
         const read_total = self.fillStats().bytes_read;
-        expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
+        expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported, .fill_wait_ns = fill_wait_ns, .rows = rows });
         self.read_reported = read_total;
         if (self.prefetcher) |pf| pf.refillCredit(wall_ns, acc.fill_bytes);
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
@@ -863,6 +872,48 @@ pub const Engine = struct {
     pub fn cancelPrefillSplit(self: *Engine) void {
         prepare_ops.cancelPrefillSplit(self);
     }
+
+    fn benchMirror(allocator: std.mem.Allocator, pool: *io_mod.FillPool, fds: []const std.c.fd_t, dir: []const u8) void {
+        const n_workers: usize = blk: {
+            const raw = std.c.getenv("SUSHI_MIRROR_WORKERS") orelse break :blk pool.opts.workers / 2;
+            break :blk std.fmt.parseInt(usize, std.mem.span(raw), 10) catch pool.opts.workers / 2;
+        };
+        const mirror = allocator.alloc(std.c.fd_t, fds.len) catch return;
+        for (fds, mirror) |fd, *m| {
+            var path_buf: [1024]u8 = undefined;
+            @memset(&path_buf, 0);
+            if (std.c.fcntl(fd, std.c.F.GETPATH, &path_buf) < 0) {
+                log.info("[expert-stream] mirror off: F_GETPATH failed\n", .{});
+                return;
+            }
+            const full = std.mem.sliceTo(&path_buf, 0);
+            const base = std.fs.path.basename(full);
+            var mp_buf: [1200]u8 = undefined;
+            const mp = std.fmt.bufPrintSentinel(&mp_buf, "{s}/{s}", .{ dir, base }, 0) catch return;
+            const mfd = std.c.open(mp.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+            if (mfd < 0) {
+                log.info("[expert-stream] mirror off: cannot open {s}\n", .{mp});
+                return;
+            }
+            _ = std.c.fcntl(mfd, std.c.F.NOCACHE, @as(c_int, 1));
+            m.* = mfd;
+        }
+        pool.mirror_primary = fds;
+        pool.mirror_files = mirror;
+        pool.mirror_workers = @min(n_workers, pool.opts.workers);
+        if (std.c.getenv("SUSHI_MIRROR_DYNAMIC")) |raw| {
+            const left = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
+            if (left > 0) {
+                pool.mirror_dynamic = true;
+                pool.mirror_min_left = left;
+            }
+        }
+        bench_mirror_pool = pool;
+        expert_stats.mirror_hook = .{ .reads = &pool.mirror_reads, .bytes = &pool.mirror_bytes };
+        log.info("[expert-stream] mirror {s}: {d} files, {d} of {d} readers read the mirror, dynamic={} min_left={d}\n", .{ dir, fds.len, pool.mirror_workers, pool.opts.workers, pool.mirror_dynamic, pool.mirror_min_left });
+    }
+    pub var bench_mirror_pool: ?*io_mod.FillPool = null;
+
 
     pub fn startPrefetch(self: *Engine, credit: PrefetchCredit) !void {
         return prefetch_ops.startPrefetch(self, credit);

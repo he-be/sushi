@@ -826,6 +826,10 @@ pub const Generator = struct {
         /// absolute positions usable by future warm-path lookups against
         /// the full prompt.
         ssm_checkpoint_pos_offset: usize = 0,
+        /// One more restore point at this ABSOLUTE position (0 = none): where the prompt's last turn starts.
+        /// A request that keeps the same system/examples and changes only its last turn restores up to here,
+        /// which the stride grid (never finer than the prefill chunk) misses on a short prompt.
+        turn_checkpoint_abs: usize = 0,
         /// Placeholder rows inside a restored prefix (prefix-cache hit on an
         /// image prompt): the vision splice starts here, not at row 0.
         vision_rows_before: usize = 0,

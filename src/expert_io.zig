@@ -288,6 +288,21 @@ pub const FillPool = struct {
     accepted: u64 = 0,
     max_depth: usize = 0,
     stats_acc: FillStats = .{},
+    /// Bench mirror: the same shards on a second disk, in the order of `mirror_primary`; the last `mirror_workers`
+    /// workers read a job from the mirror whenever a plan runs over `mirror_primary`.
+    mirror_primary: []const std.c.fd_t = &.{},
+    mirror_files: []const std.c.fd_t = &.{},
+    mirror_workers: usize = 0,
+    mirror_reads: std.atomic.Value(u64) = .init(0),
+    mirror_bytes: std.atomic.Value(u64) = .init(0),
+    /// Two-ended dynamic split while a mirrored plan runs: primary readers take jobs from the front, mirror readers
+    /// from the back (only while at least `mirror_min_left` jobs remain), so each disk takes work at its own pace.
+    mirror_dynamic: bool = false,
+    mirror_min_left: usize = 4,
+    dyn_active: bool = false,
+    dyn_front: usize = 0,
+    dyn_back: usize = 0,
+    dyn_done: usize = 0,
     /// Test seam: runs on the worker after it takes job `index`, before it reads, so a test can hold a read open.
     job_hook: ?*const fn (*FillPool, usize) void = null,
 
@@ -392,6 +407,21 @@ pub const FillPool = struct {
         self.failure = null;
         self.accepted = 0;
         self.max_depth = 0;
+        if (self.mirror_dynamic and self.mirror_workers > 0 and files.ptr == self.mirror_primary.ptr) {
+            for (self.workers) |*w| {
+                w.end = 0;
+                w.pushed = 0;
+                w.taken = 0;
+                w.completed = 0;
+            }
+            self.dyn_active = true;
+            self.dyn_front = 0;
+            self.dyn_back = plan.jobs.len;
+            self.dyn_done = 0;
+            self.cv.broadcast(io);
+            self.mu.unlock(io);
+            return;
+        }
         for (self.workers, 0..) |*w, i| {
             w.end = plan.bounds[i + 1];
             w.pushed = plan.bounds[i];
@@ -425,6 +455,24 @@ pub const FillPool = struct {
     pub fn join(self: *FillPool) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
+        if (self.dyn_active) {
+            const total = self.plan.?.jobs.len;
+            while (true) {
+                const taken = self.dyn_front + (total - self.dyn_back);
+                const wanted = if (self.cancel) taken else total;
+                if (self.dyn_done >= wanted) break;
+                self.cv.wait(io, &self.mu) catch {};
+            }
+            self.dyn_active = false;
+            const failure_d = self.failure;
+            const incomplete_d = self.dyn_done < total;
+            const cancelled_d = self.cancel;
+            self.plan = null;
+            self.mu.unlock(io);
+            if (failure_d) |f| return failureError(f.reason);
+            if (cancelled_d and incomplete_d) return error.FillCancelled;
+            return;
+        }
         while (true) {
             var done = true;
             for (self.workers) |w| {
@@ -534,7 +582,14 @@ pub const FillPool = struct {
         }
         const required = head + len;
         const started = std.Io.Timestamp.now(io, .boot);
-        const result = preadInto(files[job.file], target, read_offset, required);
+        const use_mirror = self.mirror_workers > 0 and files.ptr == self.mirror_primary.ptr and files.len == self.mirror_files.len and
+            worker + self.mirror_workers >= self.opts.workers;
+        const fd = if (use_mirror) self.mirror_files[job.file] else files[job.file];
+        if (use_mirror) {
+            _ = self.mirror_reads.fetchAdd(1, .monotonic);
+            _ = self.mirror_bytes.fetchAdd(target.len, .monotonic);
+        }
+        const result = preadInto(fd, target, read_offset, required);
         const elapsed: u64 = @intCast(@max(@as(i96, 0), started.untilNow(io, .boot).nanoseconds));
         const delivered: usize = if (result.done > head) result.done - head else 0;
         if (!job.direct) {
@@ -605,6 +660,7 @@ pub const FillPool = struct {
             });
         }
         self.workers[worker].completed += 1;
+        if (self.dyn_active) self.dyn_done += 1;
         self.cv.broadcast(io);
         self.mu.unlock(io);
     }
@@ -621,6 +677,7 @@ pub const FillPool = struct {
             .reason = reason,
         });
         self.workers[worker].completed += 1;
+        if (self.dyn_active) self.dyn_done += 1;
         self.cv.broadcast(io);
         self.mu.unlock(io);
     }
@@ -634,6 +691,21 @@ pub const FillPool = struct {
                 if (self.quit) {
                     self.mu.unlock(io);
                     return;
+                }
+                if (self.dyn_active and !self.cancel and self.plan != null and self.dyn_front < self.dyn_back) {
+                    const is_mirror = worker + self.mirror_workers >= self.opts.workers;
+                    if (!is_mirror) {
+                        index = self.dyn_front;
+                        self.dyn_front += 1;
+                        self.accepted += 1;
+                        break;
+                    }
+                    if (self.dyn_back - self.dyn_front >= self.mirror_min_left) {
+                        self.dyn_back -= 1;
+                        index = self.dyn_back;
+                        self.accepted += 1;
+                        break;
+                    }
                 }
                 const w = &self.workers[worker];
                 if (!self.cancel and w.taken < w.pushed) {
