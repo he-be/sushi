@@ -488,6 +488,12 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
   decoded value, so an escape spells the same name; every other enum member matches its canonical JSON text.
 - Code: `src/text/json_schema.zig` / `src/text/json_grammar.zig` / `src/text/token_mask.zig` / `src/text/regex.zig` (schema IR →
   streaming grammar → per-token mask), `src/reasoning_protocol.zig`.
+- `banned_strings` (chat and Messages; up to 64 phrases of 1–64 bytes, else a 400 naming it): no phrase ever appears in
+  the reply's content, the thought is not masked. Before each content draw `banned_strings.State.apply` drops, by
+  bytes, every token containing a phrase or completing one after the content's last bytes; nothing is rolled back.
+  It rides the serial constrained step: with a schema both masks apply, without one the constraint's grammar starts
+  dead (allows every token). MTP and drafts are off for it (`mtpRefusal`), tools present = not applied, and a draw the
+  bans would leave empty ignores them (logged `[ban]`). A model keeps its last 4 phrase scans (`LoadedModel.bannedIndex`).
 
 - `/props.settings.prefix_cache` = `{ram_enabled, mem_bytes, disk_bytes, disk_used_bytes, disk_entries, volume}`: `disk_bytes` is
   the SSD budget the model was given at load (0 = tier off), `disk_used_bytes` and `disk_entries` what the tier holds,

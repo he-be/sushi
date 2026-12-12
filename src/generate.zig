@@ -2328,6 +2328,7 @@ pub const Generator = struct {
                 }
             }
         }
+        if (self.sampling.ban) |ban| allowed = try self.applyBan(allocator, ban, constraint, active_mask, allowed);
         if (allowed == 0) {
             // 0 legal bytes is a grammar dead end; otherwise the vocabulary lacks a token for them.
             const legal_bytes = blk: {
@@ -2394,7 +2395,8 @@ pub const Generator = struct {
         // Advance the grammar by the sampled token's byte sequence. The mask
         // guarantees every byte is accepted (or the token has no byte form, e.g. a
         // special tag) — so a rejection here means a bug we want to surface.
-        if (token < constraint.token_bytes.bytes.len) {
+        // A dead grammar (a `banned_strings` request without a schema starts so) takes no bytes.
+        if (token < constraint.token_bytes.bytes.len and !constraint.grammar.dead) {
             if (constraint.token_bytes.bytes[token]) |bytes| {
                 for (bytes) |b| {
                     const ok = constraint.grammar.acceptByte(b);
@@ -2430,6 +2432,22 @@ pub const Generator = struct {
         }
 
         return token;
+    }
+
+    /// Turns off in the grammar's `mask` every token that would complete a banned phrase in the reply's content, and
+    /// returns how many ids the mask still keeps. A draw the bans would leave with no token keeps them all.
+    fn applyBan(self: *Generator, allocator: std.mem.Allocator, ban: *sampler.BanState, constraint: *const Constraint, mask: []bool, allowed: u32) !u32 {
+        if (constraint.proto != null) if (constraint.pending_span) |span| ban.enterContentAt(span.token_index);
+        ban.observe(self.generated_ids.items);
+        if (!ban.inContent()) return allowed;
+        const t0 = self.timer.read();
+        defer ban.mask_ns += self.timer.read() -| t0;
+        const off = try ban.apply(allocator, mask);
+        if (off == 0) return allowed;
+        if (off < allowed) return allowed - @as(u32, @intCast(off));
+        log.warn("[ban] every token left at this position completes a banned string; this draw ignores banned_strings\n", .{});
+        ban.undo(mask);
+        return allowed;
     }
 
     /// The length and stall stops, which no token decides.
@@ -3154,6 +3172,38 @@ test "L-84: stall timeout keeps finish_reason=length and records finish_details=
     try testing.expect(gen.checkBudgetStop());
     try testing.expectEqualStrings("length", gen.finish_reason);
     try testing.expectEqual(@as(?[]const u8, null), gen.finish_details);
+}
+
+test "applyBan: the reply's content is masked from the protocol boundary on, and a draw left with nothing keeps every token" {
+    const banned_strings = @import("text/banned_strings.zig");
+    const vocab = [_]?[]const u8{ "を", "退", "け", "x" };
+    var ban: sampler.BanState = .{ .index = try banned_strings.Index.build(testing.allocator, &vocab, &.{"を退け"}), .token_bytes = &vocab };
+    defer ban.deinit(testing.allocator);
+    var gen: Generator = undefined;
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    var proto = rp_mod.Protocol{};
+    var c = Constraint{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{}, .proto = &proto };
+
+    // The thought wrote を退 before the boundary at index 2: not content, nothing masked.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 0, 1 });
+    c.pending_span = .{ .token_index = 2, .byte_offset = 0 };
+    var mask = [_]bool{ true, true, true, true };
+    try testing.expectEqual(@as(u32, 4), try gen.applyBan(testing.allocator, &ban, &c, &mask, 4));
+    try testing.expect(mask[2]);
+
+    // The answer writes を退: け goes.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 0, 1 });
+    try testing.expectEqual(@as(u32, 3), try gen.applyBan(testing.allocator, &ban, &c, &mask, 4));
+    try testing.expectEqualSlices(bool, &.{ true, true, false, true }, &mask);
+
+    // The grammar allows only け: the bans give way for this draw.
+    mask = .{ false, false, true, false };
+    try testing.expectEqual(@as(u32, 1), try gen.applyBan(testing.allocator, &ban, &c, &mask, 1));
+    try testing.expect(mask[2]);
+    try testing.expectEqual(@as(u64, 1), ban.fallbacks);
+    try testing.expectEqual(@as(u64, 1), ban.masked_tokens);
 }
 
 test "mtpHistoryEnd: preserves committed head history end across idempotent releaseGpuState calls" {

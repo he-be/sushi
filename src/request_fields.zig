@@ -6,6 +6,7 @@
 const std = @import("std");
 const request_parse = @import("request_parse.zig");
 const stop_sequences = @import("stop_sequences.zig");
+const banned_strings = @import("text/banned_strings.zig");
 const trunk = @import("trunk.zig");
 const chat_mod = @import("chat.zig");
 
@@ -116,6 +117,7 @@ pub const rows = [_]Row{
     .{ .key = "seed", .kind = .seed, .on = &all },
     .{ .key = "stop", .kind = .stop, .on = &not_messages },
     .{ .key = "stop_sequences", .kind = .stop, .on = &.{.messages} },
+    .{ .key = "banned_strings", .kind = .{ .shaped = bannedStringsFault }, .on = &.{ .chat, .messages } },
     .{ .key = "max_completion_tokens", .kind = .budget, .on = &chat_completions },
     .{ .key = "max_tokens", .kind = .budget, .on = &all },
     .{ .key = "max_output_tokens", .kind = .budget, .on = &.{.responses} },
@@ -194,6 +196,10 @@ fn numberOf(v: std.json.Value) ?f64 {
 fn thinkPenaltyFault(buf: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
     if (numberOf(v) == 0) return null;
     return fieldFault(buf, "'think_penalty' is not supported: this server does not apply a think penalty; omit it or send 0", .{});
+}
+
+fn bannedStringsFault(_: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
+    return if (banned_strings.check(v)) |f| f.text() else null;
 }
 
 fn logitBiasFault(buf: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
@@ -371,6 +377,12 @@ pub fn Checked(comptime surface: Surface) type {
             const key = comptime if (surface == .messages) "stop_sequences" else "stop";
             comptime expectKind(surface, key, .stop);
             try stop_sequences.append(allocator, list, self.root.get(key));
+        }
+
+        /// Appends the request's `banned_strings`, none when absent.
+        pub fn bannedStrings(self: Self, allocator: std.mem.Allocator, list: *std.ArrayList([]const u8)) !void {
+            comptime _ = rowFor(surface, "banned_strings");
+            try banned_strings.append(allocator, list, self.root.get("banned_strings"));
         }
 
         /// `return_progress`: llama.cpp's prompt processing progress chunks on a
@@ -830,6 +842,19 @@ test "a sampler this server does not run is accepted only at the value that turn
         .{ .surface = s, .body = "{\"dry_multiplier\":0.8}", .field = "dry_multiplier" },
         .{ .surface = s, .body = "{\"xtc_probability\":0.5}", .field = "xtc_probability" },
         .{ .surface = s, .body = "{\"mirostat\":\"off\"}", .field = "mirostat" },
+    });
+}
+
+test "banned_strings: chat and messages read an array of 1..64-byte strings, other surfaces refuse it by name" {
+    try expectCases(&.{
+        .{ .surface = .chat, .body = "{\"banned_strings\":[\"を退け\",\"跳ね\"]}", .field = null },
+        .{ .surface = .messages, .body = "{\"banned_strings\":[]}", .field = null },
+        .{ .surface = .chat, .body = "{\"banned_strings\":null}", .field = null },
+        .{ .surface = .chat, .body = "{\"banned_strings\":\"跳ね\"}", .field = "banned_strings" },
+        .{ .surface = .chat, .body = "{\"banned_strings\":[\"a\",3]}", .field = "banned_strings" },
+        .{ .surface = .messages, .body = "{\"banned_strings\":[\"\"]}", .field = "banned_strings" },
+        .{ .surface = .completions, .body = "{\"banned_strings\":[\"a\"]}", .field = "banned_strings" },
+        .{ .surface = .responses, .body = "{\"banned_strings\":[\"a\"]}", .field = "banned_strings" },
     });
 }
 

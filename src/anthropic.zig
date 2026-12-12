@@ -440,6 +440,9 @@ pub fn handleAnthropicMessages(
     var stop_sequences = std.ArrayList([]const u8).empty;
     defer stop_sequences.deinit(allocator);
     try req.stops(allocator, &stop_sequences);
+    var banned = std.ArrayList([]const u8).empty;
+    defer banned.deinit(allocator);
+    try req.bannedStrings(allocator, &banned);
 
     const is_stream = req.flag("stream") orelse false;
     const model_name_raw = request_policy.servedModelId(lm, config);
@@ -516,6 +519,7 @@ pub fn handleAnthropicMessages(
         .enable_mtp = spec_flags.enable_mtp,
         .req_id = req_id,
         .grammar_schema = output_cfg.schema,
+        .banned_strings = banned.items,
         .schema_proto = prompt.rendered.schemaProtoPtr(),
         .has_tools = has_tools,
         .tools_json = tools_json,

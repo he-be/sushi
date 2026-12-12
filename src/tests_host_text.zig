@@ -39,6 +39,7 @@ test {
     _ = @import("effort.zig");
     _ = @import("reasoning_protocol.zig");
     _ = @import("stop_sequences.zig");
+    _ = @import("text/banned_strings.zig");
     _ = @import("text/decode_constraints.zig");
     _ = @import("text/json_schema.zig");
     _ = @import("text/json_grammar.zig");

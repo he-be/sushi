@@ -28,6 +28,8 @@ const request_model = @import("request_model.zig");
 const request_policy = @import("request_policy.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const sampler = @import("sampler.zig");
+const think_tags = @import("think_tags.zig");
+const io_util = @import("io_util.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const trunk = @import("trunk.zig");
@@ -352,6 +354,8 @@ pub const AdmitArmParams = struct {
     grammar_schema: ?std.json.Value = null,
     /// Must outlive `ArmedRequest` (referenced by `SchemaConstraint.deferWithProtocol`).
     schema_proto: ?*const rp_mod.Protocol = null,
+    /// `banned_strings`; read only while `admitAndArm` runs (the index keeps its own copy).
+    banned_strings: []const []const u8 = &.{},
     has_tools: bool = false,
     tools_json: ?[]const u8 = null,
     tool_choice: tool_calls_mod.ToolChoice = .auto,
@@ -374,6 +378,10 @@ pub const ArmedRequest = struct {
     none_end: request_policy.NoneEnd = .{ .eos_ids = &.{}, .owned = false },
     schema_constraint: decode_constraints.SchemaConstraint = undefined,
     schema_constraint_init: bool = false,
+    /// `schema_constraint` holds no schema: a dead grammar that only carries `ban` to the serial constrained step.
+    ban_only: bool = false,
+    ban: ?sampler.BanState = null,
+    ban_req_id: u64 = 0,
     think_bound: ?decode_constraints.ThinkBound = null,
     surface_budget: i32 = -1,
     call_force: ?decode_constraints.CallForce = null,
@@ -391,6 +399,12 @@ pub const ArmedRequest = struct {
         }
         self.none_end.deinit(allocator);
         self.none_end = .{ .eos_ids = &.{}, .owned = false };
+        if (self.ban) |*b| {
+            const per_step_us = if (b.content_steps == 0) 0 else b.mask_ns / b.content_steps / std.time.ns_per_us;
+            log.info("[ban] masked_steps={d} masked_tokens={d} content_steps={d} mask_us_per_step={d} fallbacks={d} req={d}\n", .{ b.masked_steps, b.masked_tokens, b.content_steps, per_step_us, b.fallbacks, self.ban_req_id });
+            b.deinit(allocator);
+            self.ban = null;
+        }
         if (self.schema_constraint_init) {
             self.schema_constraint.deinit();
             self.schema_constraint_init = false;
@@ -413,6 +427,43 @@ pub const ArmedRequest = struct {
         return d;
     }
 };
+
+/// Arms `banned_strings` on `out`: the phrases' index (the model's cached scan when it has one) and the request's
+/// state. Bans are applied by the serial constrained step, so a request without a schema gets a constraint whose
+/// grammar is dead from the start: it allows every token and only carries the bans.
+fn armBan(allocator: std.mem.Allocator, io: std.Io, params: AdmitArmParams, out: *ArmedRequest) !void {
+    const tb = try params.lm.grammarTokenBytes(allocator, io);
+    const sw = io_util.Stopwatch.init(io);
+    var hit = false;
+    const index = try params.lm.bannedIndex(allocator, io, params.banned_strings, &hit);
+    const index_ms = sw.read() / std.time.ns_per_ms;
+    var ban: sampler.BanState = .{ .index = index, .token_bytes = tb.bytes };
+    errdefer ban.deinit(allocator);
+    if (out.sampling.constraint == null) {
+        try out.schema_constraint.initFromValue(allocator, .{ .object = .empty }, tb);
+        out.schema_constraint.grammar.dead = true;
+        out.schema_constraint_init = true;
+        out.ban_only = true;
+        out.sampling.constraint = &out.schema_constraint.constraint;
+    }
+    // Without a protocol the think markers tell the thought from the content.
+    if (out.sampling.constraint.?.proto == null and params.enable_thinking) {
+        ban.closer_id = request_arm.atomicTokenId(allocator, params.tok, think_tags.BARE_THINK_CLOSER);
+        ban.opener_id = request_arm.atomicTokenId(allocator, params.tok, think_tags.BARE_THINK_OPENER);
+        ban.in_think = request_arm.promptOpensThink(allocator, params.tok, params.prompt_ids.*);
+    }
+    out.ban = ban;
+    out.ban_req_id = params.req_id;
+    out.sampling.ban = &out.ban.?;
+    log.info("[ban] banned_strings={d} (index {s} in {d} ms, {d} tokens never drawn){s} req={d}\n", .{
+        params.banned_strings.len,
+        if (hit) "reused" else "built",
+        index_ms,
+        index.always.len,
+        if (out.ban_only) "; serial decode, no schema" else "",
+        params.req_id,
+    });
+}
 
 /// Run the shared request admit-and-arm tail in place on `out`:
 /// media preparation, empty-prompt/context-overflow checks, `max_tokens` clamping,
@@ -527,6 +578,12 @@ pub fn admitAndArm(
         }
     }
 
+    if (params.banned_strings.len > 0) {
+        if (params.has_tools) {
+            log.warn("[ban] banned_strings not applied while tools are available (tool calls must remain reachable) req={d}\n", .{params.req_id});
+        } else try armBan(allocator, stream.io, params, out);
+    }
+
     if (params.chat_config) |cc| {
         out.none_end = try request_policy.noneEndFor(allocator, params.lm.handle != null, params.tok, cc, params.tool_choice, params.eos_slice);
         out.think_bound = request_arm.armThinkBound(allocator, params.lm.handle != null, params.lm.chat_config, params.tok, prompt_ids, params.enable_thinking, params.reasoning_budget);
@@ -554,7 +611,7 @@ pub fn admitAndArm(
             .has_tools = params.has_tools,
             .allow_parallel = tr.allow_parallel,
             .tool_choice = if (params.has_tools) params.tool_choice else .auto,
-            .kept = generation_stream.ThoughtResume.keptFor(params.continue_final, out.media.chain.len > 0, out.sampling.constraint != null),
+            .kept = generation_stream.ThoughtResume.keptFor(params.continue_final, out.media.chain.len > 0, out.sampling.constraint != null and !out.ban_only),
         };
         out.has_thought = true;
     }

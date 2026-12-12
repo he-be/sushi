@@ -155,6 +155,9 @@ pub fn handleChatCompletions(
     var stop_sequences = std.ArrayList([]const u8).empty;
     defer stop_sequences.deinit(allocator);
     try req.stops(allocator, &stop_sequences);
+    var banned = std.ArrayList([]const u8).empty;
+    defer banned.deinit(allocator);
+    try req.bannedStrings(allocator, &banned);
 
     // Always report the pack that actually serves this request (never echo an alias or raw path).
     const model_name_raw = request_policy.servedModelId(lm, config);
@@ -384,6 +387,7 @@ pub fn handleChatCompletions(
         .enable_mtp = spec_flags.enable_mtp,
         .req_id = req_id,
         .grammar_schema = grammar_schema_val,
+        .banned_strings = banned.items,
         .schema_proto = rendered.schemaProtoPtr(),
         .has_tools = has_tools,
         .tools_json = tools_json,

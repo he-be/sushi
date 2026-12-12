@@ -181,6 +181,7 @@ pub fn mtpUnsupported(sampling: SamplingParams) bool {
 
 /// Why a request runs without MTP, for the log; null when MTP may run.
 pub fn mtpRefusal(sampling: SamplingParams) ?[]const u8 {
+    if (sampling.ban != null) return "banned strings";
     if (sampling.constraint) |c| if (!c.rowsDraftable()) return "grammar-constrained output";
     if (sampling.call_force != null) return "forced tool call";
     return null;
@@ -189,7 +190,7 @@ pub fn mtpRefusal(sampling: SamplingParams) ?[]const u8 {
 /// A grammar mask or a forced tool call decides tokens a draft run would skip past, and a
 /// repeat, presence or frequency penalty reads ids no verify row has committed yet; only MTP shifts the rows.
 pub fn draftsRefused(sampling: SamplingParams) bool {
-    return sampling.constraint != null or sampling.call_force != null or penaltyActive(sampling);
+    return sampling.constraint != null or sampling.ban != null or sampling.call_force != null or penaltyActive(sampling);
 }
 
 /// Verify rows that end a round at the first `id` among `ids`; the trunk's own token after it is still the pending one.
@@ -284,6 +285,14 @@ test "mtpRefusal: a constraint speculates only where the drafter verifies rows u
     c.pstate = .{ .phase = .reasoning };
     proto.header_len = 1;
     try testing.expect(mtpRefusal(.{ .constraint = &c }) != null);
+}
+
+test "mtpRefusal: banned strings keep every draft path off, even beside a row-masked constraint" {
+    var c = Constraint{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{}, .row_masks = true };
+    var ban: sampler.BanState = undefined;
+    try testing.expectEqualStrings("banned strings", mtpRefusal(.{ .constraint = &c, .ban = &ban }).?);
+    try testing.expect(!drafterEligible(.{ .constraint = &c, .ban = &ban }));
+    try testing.expect(specDecodeUnsupported(.{ .ban = &ban }));
 }
 
 test "thoughtRound: a round ends on the closer or the grid position at or below it, and a short thought or a passed grid takes no point" {

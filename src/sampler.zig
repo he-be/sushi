@@ -17,6 +17,7 @@ const spec_types = @import("spec_types.zig");
 pub const CallForce = decode_constraints.CallForce;
 pub const Constraint = decode_constraints.Constraint;
 const ThinkBound = decode_constraints.ThinkBound;
+pub const BanState = @import("text/banned_strings.zig").State;
 pub const verifyArgmax = spec_types.verifyArgmax;
 
 pub fn isGreedyTemperature(temperature: f32) bool {
@@ -50,6 +51,9 @@ pub const SamplingParams = struct {
     /// Forced tool call (`CallForce`), owned by the request handler like
     /// `think_bound`; null = the model chooses whether to call.
     call_force: ?*CallForce = null,
+    /// `banned_strings`, owned by the request handler like `constraint`; set only beside a `constraint`, whose
+    /// serial step applies it to the reply's content. Null = nothing banned.
+    ban: ?*BanState = null,
     /// Reserved-token suppression mask: `[vocab]` bool, true = the sampler
     /// must never draw this id (reserved specials like `<|fim_hole|>`, which
     /// a degenerate distribution can rank top-5 at a collapsed position — a
@@ -69,6 +73,7 @@ pub fn argmaxOnlyRequest(sampling: SamplingParams) bool {
     return (isGreedyTemperature(sampling.temperature) or sampling.top_k == 1) and
         !penaltyActive(sampling) and
         sampling.constraint == null and
+        sampling.ban == null and
         sampling.call_force == null;
 }
 

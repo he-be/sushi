@@ -7,7 +7,7 @@
 //!   Rank 0 (pure leaves — zero `src/text/*` imports):
 //!     - std-only / zero-import leaves (forbid ALL `.zig` imports):
 //!       `utf8_seq.zig`, `regex.zig`, `pretok_json.zig`,
-//!       `tokenizer_unicode.zig`, `tokenizer_nfc_tables.zig`
+//!       `tokenizer_unicode.zig`, `tokenizer_nfc_tables.zig`, `banned_strings.zig`
 //!     - host-only cache leaf (allows only `src/cache_stats.zig`):
 //!       `segment_cache.zig`
 //!   Rank 1 (pure `src/text/`-only leaves + host prompt-prefix cache):
@@ -50,6 +50,7 @@ const Layer = struct {
 const layers = [_]Layer{
     .{ .path = "src/text/utf8_seq.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/regex.zig", .rank = 0, .kind = .std_only },
+    .{ .path = "src/text/banned_strings.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/pretok_json.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_unicode.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_nfc_tables.zig", .rank = 0, .kind = .std_only },

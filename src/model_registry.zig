@@ -26,6 +26,7 @@ const vision_mod = @import("vision.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const token_mask_mod = @import("text/token_mask.zig");
+const banned_strings = @import("text/banned_strings.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const model_discovery = @import("model_discovery.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
@@ -335,6 +336,8 @@ pub const LoadedModel = struct {
     /// lock that serializes its lazy build. See `grammarTokenBytes`.
     token_bytes: ?token_mask_mod.TokenBytes = null,
     token_bytes_mutex: std.Io.Mutex = .init,
+    /// The last few `banned_strings` scans of this vocabulary, under `token_bytes_mutex`.
+    banned_cache: banned_strings.Cache = .{},
 
     /// Stable marker indexes and exact recovery encodings, built lazily under
     /// the token-byte lock and retained until model teardown.
@@ -416,6 +419,15 @@ pub const LoadedModel = struct {
         log.info("[grammar] building token-byte table for {s} (one-time, ~50ms)\n", .{self.id});
         self.token_bytes = try token_mask_mod.build(gpa, tok);
         return &self.token_bytes.?;
+    }
+
+    /// A retained `banned_strings` index for `words` over this model's token bytes: a cached scan, else a new one
+    /// (`hit` tells which). The caller releases it.
+    pub fn bannedIndex(self: *LoadedModel, gpa: std.mem.Allocator, io: std.Io, words: []const []const u8, hit: *bool) !*banned_strings.Index {
+        self.token_bytes_mutex.lockUncancelable(io);
+        defer self.token_bytes_mutex.unlock(io);
+        const tb = try self.tokenBytesLocked(gpa);
+        return self.banned_cache.get(self.allocator, tb.bytes, words, hit);
     }
 
     /// Intern tokenizer-dependent marker data without invalidating references
@@ -521,6 +533,7 @@ pub const LoadedModel = struct {
     /// The one free of the five retained CPU fields and what is derived from them. Order matches the dependency:
     /// `token_bytes` and the markers are decoded from the tokenizer's vocabulary, so none outlives the ids it describes.
     fn freeCpuState(self: *LoadedModel) void {
+        self.banned_cache.deinit();
         if (self.token_bytes) |*tb| {
             tb.deinit();
             self.token_bytes = null;
