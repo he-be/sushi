@@ -95,6 +95,8 @@ fn lentReading() i64 {
     return -@as(i64, @intCast(gpu_mem.activeBytes())) + @as(i64, @intCast(gpu_mem.engineFree()));
 }
 
+pub const AheadCopy = prepare_mod.AheadCopy;
+
 pub const AheadStats = struct {
     /// Lookahead reads started, experts they read, and of those the experts the layer's route then used.
     started: u64 = 0,
@@ -102,6 +104,9 @@ pub const AheadStats = struct {
     used: u64 = 0,
     /// Misses the route still read itself, and how long the host waited for a lookahead to finish.
     residual: u64 = 0,
+    /// Cached experts copied ahead, and of those the ones the route used.
+    copied: u64 = 0,
+    copied_used: u64 = 0,
     wait_ns: u64 = 0,
     read_ns: u64 = 0,
 };
@@ -240,6 +245,11 @@ pub const Engine = struct {
     /// Per union member of the route being prepared: its position in the swapped-in workspace.
     ahead_union_pos: []u16 = &.{},
     ahead_spans: std.ArrayList(io_mod.FillSpan) = .empty,
+    /// Predicted experts the layer's cache holds, copied into the lookahead workspace by `ahead_copier` beside the read.
+    ahead_copies: std.ArrayList(AheadCopy) = .empty,
+    ahead_copier: ?std.Thread = null,
+    /// `SUSHI_QWEN_PREFILL_AHEAD=2`: the lookahead also copies the predicted cached experts.
+    ahead_copy_hits: bool = false,
     ahead_stats: AheadStats = .{},
     /// The union workspace of the rate-grouped layers: sized for the largest of them. A resident pack makes it only
     /// while a layer is released (`borrowLayer`), sized for the layers that may be.
@@ -600,6 +610,8 @@ pub const Engine = struct {
         self.ahead_union_pos = &.{};
         self.ahead_spans.deinit(self.allocator);
         self.ahead_spans = .empty;
+        self.ahead_copies.deinit(self.allocator);
+        self.ahead_copies = .empty;
         self.ahead_layer = null;
         for (self.grouped_union) |*operand| operand.destroy(self.allocator, self.s);
         if (self.grouped_union.len != 0) self.allocator.free(self.grouped_union);
@@ -817,7 +829,7 @@ pub const Engine = struct {
         });
         if (self.union_ahead.len != 0) {
             const a = self.ahead_stats;
-            log.info("[expert-stream] prefill-ahead: {d} reads, {d} experts read ahead, {d} of them used, {d} residual misses; read {d:.1} ms, the host waited {d:.1} ms\n", .{ a.started, a.experts, a.used, a.residual, @as(f64, @floatFromInt(a.read_ns)) / 1e6, @as(f64, @floatFromInt(a.wait_ns)) / 1e6 });
+            log.info("[expert-stream] prefill-ahead: {d} reads, {d} experts read ahead, {d} of them used, {d} residual misses, {d} cached copied ahead ({d} used); read {d:.1} ms, the host waited {d:.1} ms\n", .{ a.started, a.experts, a.used, a.residual, a.copied, a.copied_used, @as(f64, @floatFromInt(a.read_ns)) / 1e6, @as(f64, @floatFromInt(a.wait_ns)) / 1e6 });
         }
         if (self.prefetcher) |pf| log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped for lack of credit) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
         log.info("[expert-stream] route forward={d} rows={d} probe={} linear n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2} full n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2}\n", .{

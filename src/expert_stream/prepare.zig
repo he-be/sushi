@@ -71,6 +71,9 @@ pub fn activeFillWaitHook() ?FillWaitHook {
 
 pub fn noReady(_: *anyopaque, _: usize) anyerror!void {}
 
+/// A predicted cached expert's bytes copied into the lookahead workspace (`startPrefillAhead`).
+pub const AheadCopy = struct { src: [*]const u8, dst: [*]u8, len: usize };
+
 pub fn PrepareFor(comptime Deps: type) type {
     const Engine = Deps.Engine;
     const Prepared = Deps.Prepared;
@@ -903,7 +906,17 @@ pub fn PrepareFor(comptime Deps: type) type {
 
         /// Waits for a running lookahead read; true when the lookahead workspace now holds `layer`'s experts. Any
         /// other layer's lookahead (or `layer == null`) is dropped.
+        fn copyAhead(copies: []const AheadCopy) void {
+            for (copies) |c| @memcpy(c.dst[0..c.len], c.src[0..c.len]);
+        }
+
         pub fn joinPrefillAhead(self: *Engine, layer: ?u16) bool {
+            if (self.ahead_copier) |t| {
+                var clock = Clock.init();
+                t.join();
+                self.ahead_copier = null;
+                self.ahead_stats.wait_ns += clock.lap();
+            }
             if (self.ahead_running) {
                 var clock = Clock.init();
                 const out = (self.prefill_task orelse unreachable).waitAndTake();
@@ -934,12 +947,27 @@ pub fn PrepareFor(comptime Deps: type) type {
             const kept = self.geometry.kept();
             @memset(self.ahead_pos, -1);
             self.ahead_spans.clearRetainingCapacity();
+            self.ahead_copies.clearRetainingCapacity();
+            // The workspace takes the layer's slot layout, as `prepareSlab` gives the union it serves.
+            for (self.union_ahead, layer.slabs) |*operand, cached| operand.stride = cached.stride;
             var count: usize = 0;
             var bytes: u64 = 0;
             for (predicted) |expert| {
                 if (expert >= self.ahead_pos.len or self.ahead_pos[expert] >= 0 or self.isDropped(layer_index, expert)) continue;
                 const raw = layer.cache.expert_to_slot[expert];
-                if (raw >= 0 and layer.cache.ready[@intCast(raw)]) continue;
+                if (raw >= 0 and layer.cache.ready[@intCast(raw)]) {
+                    if (!self.ahead_copy_hits or count == kept) continue;
+                    for (0..n) |ci| {
+                        if (!self.union_ahead[ci].present) continue;
+                        const src = layer.slabs[ci].slotBytes(@intCast(raw));
+                        const dst = self.union_ahead[ci].slotBytes(count);
+                        self.ahead_copies.append(self.allocator, .{ .src = src.ptr, .dst = dst.ptr, .len = src.len }) catch return;
+                    }
+                    self.ahead_pos[expert] = @intCast(count);
+                    count += 1;
+                    self.ahead_stats.copied += 1;
+                    continue;
+                }
                 if (count == kept) break;
                 for (0..n) |ci| {
                     if (!self.union_ahead[ci].present) continue;
@@ -952,11 +980,24 @@ pub fn PrepareFor(comptime Deps: type) type {
                 count += 1;
             }
             if (count == 0) return;
-            const task = ensurePrefillTask(self) catch return;
-            const plan = io_mod.FillPlan.init(self.allocator, self.ahead_spans.items, COALESCE_MAX, task.pool.opts.workers, false) catch return;
+            self.ahead_layer = layer_index;
+            if (self.ahead_copies.items.len > 0) {
+                self.ahead_copier = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, copyAhead, .{self.ahead_copies.items}) catch blk: {
+                    copyAhead(self.ahead_copies.items);
+                    break :blk null;
+                };
+            }
+            if (self.ahead_spans.items.len == 0) return;
+            const task = ensurePrefillTask(self) catch {
+                self.ahead_layer = null;
+                return;
+            };
+            const plan = io_mod.FillPlan.init(self.allocator, self.ahead_spans.items, COALESCE_MAX, task.pool.opts.workers, false) catch {
+                self.ahead_layer = null;
+                return;
+            };
             task.submit(plan);
             self.ahead_running = true;
-            self.ahead_layer = layer_index;
             self.ahead_bytes = bytes;
             self.ahead_stats.started += 1;
             self.ahead_stats.experts += count;
@@ -1034,6 +1075,11 @@ pub fn PrepareFor(comptime Deps: type) type {
             var misses: u64 = 0;
             for (resolution.bindings, 0..) |binding, bi| {
                 const position: usize = if (use_ahead) self.ahead_union_pos[bi] else bi;
+                if (binding.hit and use_union and use_ahead and self.ahead_pos[binding.expert] >= 0) {
+                    // Copied ahead from this very slot: the cache has not changed since.
+                    self.ahead_stats.copied_used += 1;
+                    continue;
+                }
                 if (binding.hit and use_union) {
                     const slot = binding.slot orelse return error.ExpertBindingMissing;
                     for (0..n) |ci| {

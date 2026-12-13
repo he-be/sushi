@@ -109,6 +109,9 @@ pub const GroupCache = struct {
     ready: []bool,
     swap_starved: []u8,
     tick: u64 = 0,
+    /// The most misses a workspace (wider than the cache) route admits, its most-picked first; the rest are read for
+    /// the route only, so a long prompt does not wash out the experts decode keeps.
+    wide_admit_max: u16 = std.math.maxInt(u16),
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -396,7 +399,7 @@ pub const GroupCache = struct {
         const bindings = scratch.bindings.items[bindings_start..];
 
         const admission_cap = self.slot_to_expert.len - hits;
-        const admit_count = @min(admission_cap, misses);
+        const admit_count = @min(admission_cap, misses, if (workspace) self.wide_admit_max else std.math.maxInt(u16));
         scratch.order.clearRetainingCapacity();
         for (bindings, 0..) |binding, i| {
             if (binding.hit) continue;

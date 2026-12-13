@@ -187,7 +187,14 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
         if (!held) try startDecodePrefetch(allocator, &xfm, eng);
-        if (!held) if (std.c.getenv("SUSHI_QWEN_PREFILL_AHEAD")) |v| if (v[0] == '1') {
+        if (std.c.getenv("SUSHI_QWEN_WIDE_ADMIT")) |v| if (std.fmt.parseInt(u16, std.mem.span(v), 10)) |cap| {
+            for (eng.layers) |*layer| if (layer.active and layer.grouped == null) {
+                layer.cache.wide_admit_max = cap;
+            };
+            log.info("[qwen4] a route wider than the cache admits at most {d} of its misses\n", .{cap});
+        } else |_| {};
+        if (!held) if (std.c.getenv("SUSHI_QWEN_PREFILL_AHEAD")) |v| if (v[0] == '1' or v[0] == '2') {
+            eng.ahead_copy_hits = v[0] == '2';
             // A second union workspace (one layer's every expert) the next layer's predicted misses read into.
             if (eng.enablePrefillAhead()) {
                 log.info("[qwen4] prefill lookahead on: +{d:.2} GB workspace; a wide route reads the next layer's predicted misses behind the GPU\n", .{@as(f64, @floatFromInt(eng.geometry.kept())) * @as(f64, @floatFromInt(eng.plan.expert_bytes)) / 1e9});
