@@ -5,8 +5,9 @@
 //! tests, or another model arch) preserves `.same` manifest hits (`0` warm forwards, `0` dry plan probes),
 //! while ANY edit to shared engine/kernel/billing/arena code or the target arch invalidates the digest.
 //!
+//! Host-sized plans also get a digest omitting only shader source from these inputs.
 //! Fail-closed invariant:
-//! - Every `.zig`, `.metal`, `.h`, and `.c` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
+//! - Every `.zig`, `.metal`, `.h`, `.c`, and `.json` file under `src/` is hashed BY DEFAULT unless it is a test/fixture
 //!   file or matches the explicitly audited non-engine allowlist below.
 //! - Any future engine file added under `src/` is automatically included without touching this file.
 //! - Arch folders (`src/<arch>/` containing `arch.zig`, plus `src/kernels/<arch>/`) are discovered dynamically
@@ -28,6 +29,7 @@ pub const excluded_top_dirs = [_][]const u8{
     "encoder",
     "exl3_ubench",
     "fixtures",
+    "litegpu",
     "mcp",
     "prefix",
     "sushibar",
@@ -130,6 +132,7 @@ pub const excluded_top_files = [_][]const u8{
     "kld_layer_major.zig",
     "repack.zig",
     "repack_stamp.zig",
+    "litegpu_main.zig",
     "ubench_main.zig",
     "ubench_report.zig",
     "ubench_shared.zig",
@@ -145,10 +148,12 @@ pub const BuildKnobs = struct {
 pub const ArchHash = struct {
     name: []const u8,
     hash: [Sha256.digest_length]u8,
+    plan: [Sha256.digest_length]u8,
 };
 
 pub const TreeHashes = struct {
     common: [Sha256.digest_length]u8,
+    plan_common: [Sha256.digest_length]u8,
     arches: []ArchHash,
     watched_dirs: [][]const u8,
     watched_files: [][]const u8,
@@ -216,12 +221,15 @@ pub fn addOptionsModule(
 
     const names = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
     const digests = b.allocator.alloc([]const u8, resolved.arch_digests.len) catch @panic("OOM");
+    const plans = b.allocator.alloc([]const u8, resolved.arch_names.len) catch @panic("OOM");
     for (resolved.arch_names, resolved.arch_digests, 0..) |name, *digest, i| {
         names[i] = b.dupe(name);
         digests[i] = b.dupe(digest);
+        plans[i] = b.dupe(&planDigest(tree, knobs, i));
     }
     opts.addOption([]const []const u8, "arch_names", names);
     opts.addOption([]const []const u8, "arch_digests", digests);
+    opts.addOption([]const []const u8, "plan_digests", plans);
 
     const mod = opts.createModule();
     mod.strip = strip;
@@ -325,7 +333,8 @@ pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Di
     var read_buf: std.ArrayList(u8) = .empty;
     defer read_buf.deinit(allocator);
 
-    const common_hash = try hashFileList(io, allocator, src_dir, common_files.items, &read_buf);
+    var plan_common: [Sha256.digest_length]u8 = undefined;
+    const common_hash = try hashFileList(io, allocator, src_dir, common_files.items, &read_buf, &plan_common);
     var arches = try allocator.alloc(ArchHash, arch_names.items.len);
     var arches_init: usize = 0;
     errdefer {
@@ -335,8 +344,9 @@ pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Di
     for (arch_names.items, arch_file_lists, 0..) |name, l, i| {
         const duped = try allocator.dupe(u8, name);
         errdefer allocator.free(duped);
-        const h = try hashFileList(io, allocator, src_dir, l.items, &read_buf);
-        arches[i] = .{ .name = duped, .hash = h };
+        var plan: [Sha256.digest_length]u8 = undefined;
+        const h = try hashFileList(io, allocator, src_dir, l.items, &read_buf, &plan);
+        arches[i] = .{ .name = duped, .hash = h, .plan = plan };
         arches_init += 1;
     }
 
@@ -348,6 +358,7 @@ pub fn computeTree(io: std.Io, allocator: std.mem.Allocator, root_dir: std.Io.Di
     const owned_files = try watched_files.toOwnedSlice(allocator);
     return .{
         .common = common_hash,
+        .plan_common = plan_common,
         .arches = arches,
         .watched_dirs = owned_dirs,
         .watched_files = owned_files,
@@ -502,7 +513,8 @@ pub fn isSourceExtension(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".zig") or
         std.mem.endsWith(u8, name, ".metal") or
         std.mem.endsWith(u8, name, ".h") or
-        std.mem.endsWith(u8, name, ".c");
+        std.mem.endsWith(u8, name, ".c") or
+        std.mem.endsWith(u8, name, ".json");
 }
 
 pub fn isTestFile(rel_under_src: []const u8) bool {
@@ -545,15 +557,88 @@ fn findArch(name: []const u8, arch_names: []const []const u8) ?usize {
     return null;
 }
 
+fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
+    const arch = tree.arches[index];
+    var h = Sha256.init(.{});
+    h.update("sushi-host-plan-v1\x00");
+    updateKnobs(&h, knobs);
+    h.update(&tree.plan_common);
+    h.update(arch.name);
+    h.update(&arch.plan);
+    var sum: [Sha256.digest_length]u8 = undefined;
+    h.final(&sum);
+    return std.fmt.bytesToHex(sum, .lower);
+}
+
+// Pin the Zig surrounding the audited Metal runs. A new multiline host
+// value (e.g. a parsed tile size) must be hashed until the module is re-audited.
+const embedded_metal = [_]struct { []const u8, []const u8 }{
+    .{ "exl3/project_rows_source.zig", "42cf9381a05afe33f14ab6c8b3b7b357bafc6d56fcc8318c2cce460f14b138ca" },
+    .{ "exl3/kernels_source_i8.zig", "5b5f3c3d51a78b45942a85292be055d95ce0d01576409189149a1566df78b24d" },
+    .{ "exl3/rate_groups_kernels.zig", "b9826b1d8dcabe366f20223890a9d0fe427c3145e472882742a965090e548e19" },
+    .{ "tensor/metallib_exl3_rg.zig", "17dcec4968c1f00b2f052053534d8f3371883000f6854338f888df81332a2531" },
+};
+
+fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
+    for (embedded_metal) |entry| {
+        if (!std.mem.eql(u8, rel, entry[0])) continue;
+        var full = host.*;
+        hashFile(&full, rel, bytes);
+        const compact = hostSource(bytes);
+        var sum: [32]u8 = undefined;
+        Sha256.hash(compact, &sum, .{});
+        if (std.mem.eql(u8, &std.fmt.bytesToHex(sum, .lower), entry[1])) {
+            hashFile(host, rel, compact);
+        } else {
+            host.* = full;
+        }
+        return;
+    }
+    hashFile(host, rel, bytes);
+}
+
+// Compact in place AFTER hashing the original bytes for PSO trust. A Zig
+// multiline string occupies consecutive lines starting with two backslashes.
+// Keep one empty literal per run so moving a shader across host code is visible.
+fn hostSource(bytes: []u8) []const u8 {
+    var used: usize = 0;
+    var in_shader = false;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const shader = std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "\\\\");
+        if (shader and in_shader) continue;
+        in_shader = shader;
+        const kept = if (shader) "\\\\" else line;
+        std.mem.copyForwards(u8, bytes[used..][0..kept.len], kept);
+        used += kept.len;
+        if (lines.index != null) {
+            bytes[used] = '\n';
+            used += 1;
+        }
+    }
+    return bytes[0..used];
+}
+
+fn hashFile(digest: *Sha256, rel: []const u8, bytes: []const u8) void {
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, bytes.len, .little);
+    digest.update(rel);
+    digest.update("\x00");
+    digest.update(&len_le);
+    digest.update(bytes);
+}
+
 fn hashFileList(
     io: std.Io,
     allocator: std.mem.Allocator,
     src_dir: std.Io.Dir,
     rel_paths: []const []const u8,
     read_buf: *std.ArrayList(u8),
+    plan: *[Sha256.digest_length]u8,
 ) ![Sha256.digest_length]u8 {
     var h = Sha256.init(.{});
     h.update(tree_domain);
+    var host = h;
     var io_buf: [64 * 1024]u8 = undefined;
     for (rel_paths) |rel| {
         read_buf.clearRetainingCapacity();
@@ -570,13 +655,11 @@ fn hashFileList(
             reader.interface.tossBuffered();
         }
 
-        h.update(rel);
-        h.update("\x00");
-        var len_le: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len_le, read_buf.items.len, .little);
-        h.update(&len_le);
-        h.update(read_buf.items);
+        hashFile(&h, rel, read_buf.items);
+        if (std.mem.endsWith(u8, rel, ".metal")) continue;
+        hashHostFile(&host, rel, read_buf.items);
     }
+    host.final(plan);
     var sum: [Sha256.digest_length]u8 = undefined;
     h.final(&sum);
     return sum;
@@ -671,10 +754,14 @@ test "engine digest: fail-closed common/per-arch isolation, non-engine exclusion
     try std.testing.expectEqualStrings(r_ds.forArch("qwen4"), r_dsk.forArch("qwen4"));
     try std.testing.expect(!std.mem.eql(u8, r_ds.forArch("dsv41"), r_dsk.forArch("dsv41")));
 
+    try std.testing.expect(!std.mem.eql(u8, &planDigest(&t0, knobs, 0), &planDigest(&t_ds, knobs, 0)));
+    try std.testing.expectEqual(planDigest(&t_ds, knobs, 0), planDigest(&t_dsk, knobs, 0));
+
     // Editing src/tensor/* changes common, all, AND every arch.
     try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 2;\n");
     var t_shared = try computeTree(io, a, tmp.dir);
     defer t_shared.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, &planDigest(&t_shared, knobs, 0), &planDigest(&t_dsk, knobs, 0)));
     var r_shared = try resolve(a, &t_shared, knobs);
     defer r_shared.deinit(a);
     try std.testing.expect(!std.mem.eql(u8, &r_dsk.common, &r_shared.common));
@@ -803,4 +890,60 @@ test "engine digest: symlinked arch dirs are hashed recursively and broken symli
     // A broken symlink inside src/ must fail closed rather than silently hashing zero files.
     try tmp.dir.symLink(io, "does_not_exist.zig", "src/broken.zig", .{});
     try std.testing.expectError(error.FileNotFound, computeTree(io, a, tmp.dir));
+}
+
+test "host plan digest separates embedded Metal from host dispatch in the same Zig file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][]const u8{
+        "src/exl3/project_rows_source.zig",
+        "src/exl3/kernels_source_i8.zig",
+        "src/exl3/rate_groups_kernels.zig",
+        "src/tensor/metallib_exl3_rg.zig",
+        "src/exl3/unknown_source.zig",
+    }) |path| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeTestFile(io, tmp.dir, "src/dsv41/arch.zig", "");
+        const unknown = std.mem.endsWith(u8, path, "unknown_source.zig");
+        const before = try std.Io.Dir.cwd().readFileAlloc(io, if (unknown) "src/exl3/project_rows_source.zig" else path, a, .limited(1 << 20));
+        defer a.free(before);
+        const at = std.mem.indexOf(u8, before, "\\\\") orelse return error.MissingShader;
+        const after = try std.mem.concat(a, u8, &.{ before[0..at], "\\\\// shader edit\n    ", before[at..] });
+        defer a.free(after);
+        const host = try std.mem.concat(a, u8, &.{ after, "\npub const dispatch_rows = 12;\n" });
+        defer a.free(host);
+        var plans: [3][64]u8 = undefined;
+        var engines: [3][64]u8 = undefined;
+        for ([_][]const u8{ before, after, host }, 0..) |data, j| {
+            try writeTestFile(io, tmp.dir, path, data);
+            var tree = try computeTree(io, a, tmp.dir);
+            defer tree.deinit(a);
+            var resolved = try resolve(a, &tree, .{});
+            defer resolved.deinit(a);
+            plans[j] = planDigest(&tree, .{}, 0);
+            engines[j] = resolved.forArch("dsv41")[0..64].*;
+        }
+        try std.testing.expectEqual(!unknown, std.mem.eql(u8, &plans[0], &plans[1]));
+        try std.testing.expect(!std.mem.eql(u8, &plans[1], &plans[2]));
+        try std.testing.expect(!std.mem.eql(u8, &engines[0], &engines[1]));
+        try std.testing.expect(!std.mem.eql(u8, &engines[1], &engines[2]));
+    }
+}
+
+test "host plan digest retains unaudited multiline scratch sizing in a shader module" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var plans: [2][32]u8 = undefined;
+    for ([_][]const u8{ "16", "128" }, 0..) |size, i| {
+        const data = try std.fmt.allocPrint(a, "const size =\n    \\\\{s}\n;\npub const scratch = @import(\"std\").fmt.parseInt(usize, size, 10) catch unreachable;\n", .{size});
+        defer a.free(data);
+        try writeTestFile(io, tmp.dir, "src/exl3/project_rows_source.zig", data);
+        var tree = try computeTree(io, a, tmp.dir);
+        defer tree.deinit(a);
+        plans[i] = tree.plan_common;
+    }
+    try std.testing.expect(!std.mem.eql(u8, &plans[0], &plans[1]));
 }

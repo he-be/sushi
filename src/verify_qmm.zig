@@ -458,6 +458,8 @@ pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
 pub const MIXED_PLAIN_MIN_N: c_int = 5120;
 
 var vqmm_mixed_plain_engaged: bool = false;
+pub var mtp_coarse_nax_dispatches: usize = 0;
+var mtp_coarse_nax_engaged: bool = false;
 
 /// Test seam: the parity test drives the plain-SIMD mixed-width arms without
 /// touching the process environment (correctness is not a perf question).
@@ -469,7 +471,7 @@ pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
 }
 
 /// Pure lane selection for the verify-qmm family (hermetically pinned by
-/// the NAX dispatch-table test). Shared floors: M 2..16, N >= 512 (tiny-N
+/// the NAX dispatch-table test). Shared floors: M 2..64, N >= 512 (tiny-N
 /// projections — GDN ba proj, MoE routers — gain nothing over stock qmv
 /// while the per-call kernel-node build ~10us is real; ~50 such calls ride
 /// every verify round). Lanes:
@@ -481,7 +483,7 @@ pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
 ///   byte-identical to the pre-NAX dispatch; msg takes N >= 100000.
 /// - none: stock mlx_quantized_matmul.
 pub fn vqmmLaneFor(m: c_int, K: c_int, N: c_int, nax_on: bool, nax_min_m: c_int) VqmmLane {
-    if (m < 2 or m > 16) return .none;
+    if (m < 2 or m > 64) return .none;
     if (N < 512) return .none;
     if (nax_on and m >= nax_min_m and @mod(K, 256) == 0 and @mod(N, 32) == 0) return .nax;
     if (m > 7) return .none;
@@ -491,7 +493,7 @@ pub fn vqmmLaneFor(m: c_int, K: c_int, N: c_int, nax_on: bool, nax_min_m: c_int)
 
 /// Verify-width qmm dispatch (three lanes; see vqmmLaneFor). Returns the
 /// [.., M, N] product when the shape is eligible — split-K (M 2..7),
-/// msg wide tile (M 2..7 at huge N), or the NAX m16 tile (M 8..16,
+/// msg wide tile (M 2..7 at huge N), or the NAX m16 tile (M 8..64,
 /// M5-class machines only) — null to fall through to stock. 4-bit affine,
 /// gs in {32,64,128}, bf16/fp16 activations.
 pub fn verifyQmm(
@@ -517,7 +519,11 @@ pub fn verifyQmm(
     if (xsh.len < 2) return null;
     const K: c_int = xsh[xsh.len - 1];
     var m: c_int = 1;
-    for (xsh[0 .. xsh.len - 1]) |d| m *= d;
+    for (xsh[0 .. xsh.len - 1]) |d| {
+        if (d <= 0 or d > 64) return null;
+        m *= d;
+        if (m > 64) return null;
+    }
     const wsh = mlx.getShape(w);
     if (wsh.len != 2) return null;
     const N: c_int = wsh[0];
@@ -545,9 +551,9 @@ pub fn verifyQmm(
     };
     switch (lane) {
         .none => return null,
-        // NAX m16 tile (M5-class): M 8..16 by default — past the plain-SIMD
+        // NAX m16 tile (M5-class): M 8..64 by default — past the plain-SIMD
         // register cliff. Construction stays strictly behind the probe.
-        .nax => return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh),
+        .nax => return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, true),
         // Huge-N (lm_head class): the tiny-tile split-K grid thrashes the
         // scheduler there (measured 2.1x stock at M=4) — route through the
         // wide multi-simdgroup tile instead (2-column tile at M=7).
@@ -661,7 +667,7 @@ pub const VQMM_NAX_HEADER: [:0]const u8 =
     \\
 ;
 
-/// MTPLX's _build_kernel_m16_nax_ktmpl body VERBATIM (nax_verify.py,
+/// Adapted from MTPLX's _build_kernel_m16_nax_ktmpl (nax_verify.py,
 /// Apache-2.0; single-brace form of their f-string). The tensor
 /// extents/strides encode dflash's working matmul2d convention — treat
 /// them as opaque and correct, do not re-derive. Geometry: threadgroup =
@@ -691,6 +697,8 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\uint sg_id = simdgroup_index_in_threadgroup;
     \\uint lane = thread_index_in_simdgroup;
     \\uint tg_n = threadgroup_position_in_grid.y;
+    \\uint m_tile = threadgroup_position_in_grid.z;
+    \\int m0 = int(m_tile) * BM;
     \\int N = int(N_size);
     \\int n0 = int(tg_n) * BN;
     \\int k_begin = int(sg_id) * K_chunk;
@@ -710,7 +718,7 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\matmul2d<desc, metal::execution_simdgroup> op;
     \\
     \\tensor<device T, dextents<int, 2>, tensor_inline> A(
-    \\    (device T*)x,
+    \\    (device T*)x + size_t(m0) * size_t(K),
     \\    dextents<int, 2>{K, BM},
     \\    array<int, 2>{1, K});
     \\tensor<threadgroup T, dextents<int, 2>, tensor_inline> B(
@@ -734,11 +742,25 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\int n_global = n0 + int(lane);
     \\for (int k0 = k_begin; k0 < k_end; k0 += BK) {
     \\    const device uchar* wp =
-    \\        ((const device uchar*)w_q) + n_global * K_bytes + (k0 * BITS) / 8;
-    \\    float scale = float(scales[n_global * K_by_gs + (k0 / GS)]);
-    \\    float bias = float(biases[n_global * K_by_gs + (k0 / GS)]);
+    \\        ((const device uchar*)w_q) + (size_t)n_global * (size_t)K_bytes + (size_t)((k0 * BITS) / 8);
+    \\    float scale = float(scales[(size_t)n_global * (size_t)K_by_gs + (size_t)(k0 / GS)]);
+    \\    float bias = float(biases[(size_t)n_global * (size_t)K_by_gs + (size_t)(k0 / GS)]);
     \\
-    \\    if constexpr (BITS == 4) {
+    \\    if constexpr (BITS == 3) {
+    \\        _Pragma("unroll")
+    \\        for (int pack = 0; pack < 2; ++pack) {
+    \\            uint32_t p =
+    \\                uint32_t(wp[pack * 3 + 0]) |
+    \\                (uint32_t(wp[pack * 3 + 1]) << 8) |
+    \\                (uint32_t(wp[pack * 3 + 2]) << 16);
+    \\            _Pragma("unroll")
+    \\            for (int ki = 0; ki < 8; ++ki) {
+    \\                uint32_t q = (p >> (ki * 3)) & 0x7u;
+    \\                B_tile[sg_id][(pack * 8 + ki) * BN + int(lane)] =
+    \\                    T(float(q) * scale + bias);
+    \\            }
+    \\        }
+    \\    } else if constexpr (BITS == 4) {
     \\        _Pragma("unroll")
     \\        for (int pack = 0; pack < 2; ++pack) {
     \\            uint32_t p =
@@ -812,7 +834,7 @@ pub const VQMM_NAX_SOURCE: [:0]const u8 =
     \\    float acc = (acc01 + acc23) + (acc45 + acc67);
     \\    int row = off / BN;
     \\    int col = off - row * BN;
-    \\    y[row * N + n0 + col] = T(acc);
+    \\    y[size_t(m0 + row) * size_t(N) + size_t(n0 + col)] = T(acc);
     \\}
 ;
 
@@ -841,53 +863,56 @@ fn getVerifyQmmNaxKernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
+fn naxPaddedRows(m: c_int) c_int {
+    return @divTrunc(m + 15, 16) * 16;
+}
+
 /// The M-padding half of the NAX host contract, split out so it can be
 /// exercised hermetically on non-M5 machines (the scaffolding test wraps
 /// it around STOCK qmm — zero pad rows must produce zero output rows):
 /// collapse the caller's leading shape to [m, K] (mirrors MTPLX's
 /// x.reshape(m, k) so row padding is well-defined for every batch shape),
-/// then zero-pad the row axis to the tile's fixed 16. Owned handle.
-fn naxPadTo16(s: mlx.mlx_stream, x: mlx.mlx_array, m: c_int, K: c_int, xd: mlx.mlx_dtype) !mlx.mlx_array {
+/// then zero-pad only the last partial 16-row tile. Owned handle.
+fn naxPadTo16Mult(s: mlx.mlx_stream, x: mlx.mlx_array, m: c_int, K: c_int, xd: mlx.mlx_dtype) !mlx.mlx_array {
     var x2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x2);
     const x2_shape = [_]c_int{ m, K };
     try mlx.check(mlx.mlx_reshape(&x2, x, &x2_shape, 2, s));
-    var x16 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(x16);
-    if (m < 16) {
+    var x_pad = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(x_pad);
+    const m_pad = naxPaddedRows(m);
+    if (m < m_pad) {
         var zero = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(zero);
         const zdims = [_]c_int{};
         try mlx.check(mlx.mlx_zeros(&zero, &zdims, 0, xd, s));
         const pad_axes = [_]c_int{0};
         const pad_low = [_]c_int{0};
-        const pad_high = [_]c_int{16 - m};
-        try mlx.check(mlx.mlx_pad(&x16, x2, &pad_axes, 1, &pad_low, 1, &pad_high, 1, zero, "constant", s));
+        const pad_high = [_]c_int{m_pad - m};
+        try mlx.check(mlx.mlx_pad(&x_pad, x2, &pad_axes, 1, &pad_low, 1, &pad_high, 1, zero, "constant", s));
     } else {
-        try mlx.check(mlx.mlx_array_set(&x16, x2));
+        try mlx.check(mlx.mlx_array_set(&x_pad, x2));
     }
-    return x16;
+    return x_pad;
 }
 
-/// The slice-back half: first m rows of the [16, N] tile output (pad rows
+/// The slice-back half: first m rows of the [m_pad, N] output (pad rows
 /// dropped). Owned handle.
-fn naxSliceRows(s: mlx.mlx_stream, y16: mlx.mlx_array, m: c_int, N: c_int) !mlx.mlx_array {
+fn naxSliceRows(s: mlx.mlx_stream, y_pad: mlx.mlx_array, m: c_int, m_pad: c_int, N: c_int) !mlx.mlx_array {
     var ym = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(ym);
-    if (m < 16) {
+    if (m < m_pad) {
         const start = [_]c_int{ 0, 0 };
         const stop = [_]c_int{ m, N };
         const strides = [_]c_int{ 1, 1 };
-        try mlx.check(mlx.mlx_slice(&ym, y16, &start, 2, &stop, 2, &strides, 2, s));
+        try mlx.check(mlx.mlx_slice(&ym, y_pad, &start, 2, &stop, 2, &strides, 2, s));
     } else {
-        try mlx.check(mlx.mlx_array_set(&ym, y16));
+        try mlx.check(mlx.mlx_array_set(&ym, y_pad));
     }
     return ym;
 }
 
-/// Run the NAX m16 tile: pad the activations to the fixed [16, K] tile
-/// ("weight streaming dominates so padded rows are nearly free" — the
-/// source ledger), grid (256, N/32), slice y back to the caller's M rows.
+/// Dispatch one grid plane per 16-row tile, then drop any trailing pad rows.
 fn runVerifyQmmNax(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -901,28 +926,31 @@ fn runVerifyQmmNax(
     N: c_int,
     xd: mlx.mlx_dtype,
     xsh: []const c_int,
+    log_engaged: bool,
 ) !?mlx.mlx_array {
-    if (!vqmm_nax_engaged) {
+    if (log_engaged and !vqmm_nax_engaged) {
         vqmm_nax_engaged = true;
         log.info("[vqmm] NAX verify lane engaged at {d}-bit: M={d} K={d} N={d} gs={d} min_m={d} (SUSHI_VERIFY_QMM=0 restores stock)\n", .{ bits, m, K, N, group_size, naxMinMForBits(bits) });
     }
-    const x16 = try naxPadTo16(s, x, m, K, xd);
-    defer _ = mlx.mlx_array_free(x16);
+    const m_pad = naxPaddedRows(m);
+    const m_tiles = @divExact(m_pad, 16);
+    const x_pad = try naxPadTo16Mult(s, x, m, K, xd);
+    defer _ = mlx.mlx_array_free(x_pad);
 
     const N_arr = try cachedScalarInt(N);
 
     const config = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const y_shape = [_]c_int{ 16, N };
+    const y_shape = [_]c_int{ m_pad, N };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, @divExact(N, 32), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, @divExact(N, 32), m_tiles));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KCONST", K));
 
-    const inputs_arr = [_]mlx.mlx_array{ x16, w, sc, bi, N_arr };
+    const inputs_arr = [_]mlx.mlx_array{ x_pad, w, sc, bi, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
 
@@ -931,12 +959,12 @@ fn runVerifyQmmNax(
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    var y16 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(y16);
-    try mlx.check(mlx.mlx_vector_array_get(&y16, outputs_vec, 0));
+    var y_pad = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_pad);
+    try mlx.check(mlx.mlx_vector_array_get(&y_pad, outputs_vec, 0));
 
     // Drop the pad rows, restore the caller's leading shape with N last.
-    const ym = try naxSliceRows(s, y16, m, N);
+    const ym = try naxSliceRows(s, y_pad, m, m_pad, N);
     defer _ = mlx.mlx_array_free(ym);
 
     var out_shape_buf: [8]c_int = undefined;
@@ -948,6 +976,49 @@ fn runVerifyQmmNax(
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(&y, ym, out_shape_buf[0..ndim].ptr, @intCast(ndim), s));
     return y;
+}
+
+/// NAX m16 tile for 3-bit affine MTP coarse shortlist readouts (`m in 3..64`, `N >= 5120`, `gs == 64`).
+pub fn mtpCoarseNax(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    bits: u32,
+    group_size: u32,
+) !?mlx.mlx_array {
+    if (!verifyQmmEnabled() or !mlx.streamIsGpu(s) or !verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return null;
+    if (bits != 3 or group_size != 64) return null;
+    if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
+    const xd = mlx.mlx_array_dtype(x);
+    if (xd != .bfloat16 or mlx.mlx_array_dtype(sc) != xd or mlx.mlx_array_dtype(bi) != xd or mlx.mlx_array_dtype(w) != .uint32) return null;
+    const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 3) return null;
+    const K: c_int = xsh[xsh.len - 1];
+    var m: c_int = 1;
+    for (xsh[0 .. xsh.len - 1]) |d| {
+        if (d <= 0 or d > 64) return null;
+        m *= d;
+        if (m > 64) return null;
+    }
+    if (m < 3) return null;
+    const wsh = mlx.getShape(w);
+    if (wsh.len != 2) return null;
+    const N: c_int = wsh[0];
+    if (N < 5120 or @rem(N, 32) != 0) return null;
+    if (K <= 0 or @rem(K, 128) != 0 or @rem(K, @as(c_int, @intCast(group_size))) != 0) return null;
+    if (@as(i64, wsh[1]) * 32 != @as(i64, K) * @as(i64, bits)) return null;
+    const ssh = mlx.getShape(sc);
+    if (ssh.len != 2 or ssh[0] != N or ssh[1] != @divExact(K, @as(c_int, @intCast(group_size)))) return null;
+    if (!std.mem.eql(c_int, ssh, mlx.getShape(bi))) return null;
+    if (!mtp_coarse_nax_engaged) {
+        mtp_coarse_nax_engaged = true;
+        log.info("[vqmm] NAX MTP coarse lane engaged at {d}-bit: M={d} K={d} N={d} gs={d} min_m=3\n", .{ bits, m, K, N, group_size });
+    }
+    const out = (try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, K, N, xd, xsh, false)) orelse return null;
+    mtp_coarse_nax_dispatches += 1;
+    return out;
 }
 
 fn expectVerifyQmmNoWorseThanStock(
@@ -1010,6 +1081,7 @@ fn expectVerifyQmmNoWorseThanStock(
         const t: f64 = td[i];
         const r: f64 = rd[i];
         const g: f64 = gd[i];
+        try testing.expect(std.math.isFinite(t) and std.math.isFinite(r) and std.math.isFinite(g));
         // Clamped denominator: a near-zero output of a heavily-cancelling dot
         // product must not manufacture a huge ratio from a tiny absolute error.
         const denom = @max(1.0, @abs(t));
@@ -1259,7 +1331,7 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
         const simd_sub = [_]c_int{ 2, 4, 7 };
         const simd_ms: []const c_int = if (ci == 0) &simd_all else &simd_sub;
         const nax_all = [_]c_int{ 8, 9, 12, 16 };
-        const nax_sub = [_]c_int{ 8, 16 };
+        const nax_sub = [_]c_int{ 8, 16, 17, 64 };
         const nax_ms: []const c_int = if (!verifyQmmNaxEnabled()) &.{} else if (ci == 0) &nax_all else &nax_sub;
         const total_ms = simd_ms.len + nax_ms.len;
         var mi: usize = 0;
@@ -1309,13 +1381,13 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
 
         // Ineligible widths fall through to stock (null). The NAX probe is
         // FORCED false so this pins the plain-SIMD (M1-M4) dispatch on every
-        // machine, an M5 running the suite included: M=1 stays qmv, M 8..16
+        // machine, an M5 running the suite included: M=1 stays qmv, M 8..64
         // must NOT reach the split-K family (the measured spill cliff past 7
-        // live row vectors), and M=17 is past every lane.
+        // live row vectors), and M=65 is past every lane.
         {
             const no_nax = @import("sushi_device").forceMatrix(false);
             defer no_nax.end();
-            for ([_]c_int{ 1, 8, 16, 17 }) |bad_m| {
+            for ([_]c_int{ 1, 8, 16, 17, 65 }) |bad_m| {
                 const xn: usize = @intCast(bad_m * cs.k);
                 const xbuf = try allocator.alloc(f32, xn);
                 defer allocator.free(xbuf);
@@ -1330,13 +1402,13 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
             }
         }
 
-        // M=1 stays stock under the REAL probe too (MTPLX's tile nominally
-        // covers M 1..16, but M=1 belongs to stock qmv on every machine).
-        {
-            const xbuf = try allocator.alloc(f32, @intCast(cs.k));
+        // M=1 and M=65 stay stock under the REAL probe too (MTPLX's tile covers
+        // M 8..64 on NAX, while M=1 belongs to stock qmv on every machine).
+        for ([_]c_int{ 1, 65 }) |dm| {
+            const xbuf = try allocator.alloc(f32, @intCast(dm * cs.k));
             defer allocator.free(xbuf);
             for (xbuf) |*v| v.* = 0.1;
-            const xshape = [_]c_int{ 1, 1, cs.k };
+            const xshape = [_]c_int{ 1, dm, cs.k };
             const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xshape, 3, .float32);
             defer _ = mlx.mlx_array_free(x32);
             var x = mlx.mlx_array_new();
@@ -1504,14 +1576,14 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
     }
 }
 
-test "vqmmLaneFor: NAX dispatch table (M 8..16 route to the m16 tile only when the probe is live)" {
+test "vqmmLaneFor: NAX dispatch table (M 8..64 route to the m16 tile only when the probe is live)" {
     // Pure lane selection — todo-m5-nax.md §7. Hermetic on every machine:
     // no kernels are built, only the routing decision is pinned.
     const nax_off = false;
     const nax_on = true;
 
     // Plain-SIMD machine (probe false): the table is byte-identical to the
-    // pre-NAX dispatch — M 8..16 fall through to stock.
+    // pre-NAX dispatch — M 8..64 fall through to stock.
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(1, 5120, 17408, nax_off, 8));
     try testing.expectEqual(VqmmLane.splitk, vqmmLaneFor(2, 5120, 17408, nax_off, 8));
     try testing.expectEqual(VqmmLane.splitk, vqmmLaneFor(7, 5120, 17408, nax_off, 8));
@@ -1528,16 +1600,20 @@ test "vqmmLaneFor: NAX dispatch table (M 8..16 route to the m16 tile only when t
     // 16-row padding waste makes SIMD competitive at small M).
     try testing.expectEqual(VqmmLane.splitk, vqmmLaneFor(7, 5120, 17408, nax_on, 8));
     try testing.expectEqual(VqmmLane.msg, vqmmLaneFor(7, 5120, 151936, nax_on, 8));
-    // M 8..16 route to the NAX tile when its stricter geometry holds…
+    // M 8..64 route to the NAX tile when its stricter geometry holds…
     try testing.expectEqual(VqmmLane.nax, vqmmLaneFor(8, 5120, 17408, nax_on, 8));
     try testing.expectEqual(VqmmLane.nax, vqmmLaneFor(16, 5120, 17408, nax_on, 8));
     // …including the lm_head class natively (N=151936 % 32 == 0 — no msg
     // variant needed past M=7).
     try testing.expectEqual(VqmmLane.nax, vqmmLaneFor(9, 5120, 151936, nax_on, 8));
-    // Tile-ineligible geometry at M 8..16 stays stock: K % 256, N % 32.
+    // Tile-ineligible geometry at M 8..64 stays stock: K % 256, N % 32.
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(8, 5184, 17408, nax_on, 8)); // 5184 % 256 == 64
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(8, 5120, 17412, nax_on, 8)); // 17412 % 32 == 4
-    try testing.expectEqual(VqmmLane.none, vqmmLaneFor(17, 5120, 17408, nax_on, 8)); // past every lane
+    for ([_]c_int{ 17, 32, 48, 64 }) |m| {
+        try testing.expectEqual(VqmmLane.nax, vqmmLaneFor(m, 5120, 17408, nax_on, 8));
+        try testing.expectEqual(VqmmLane.none, vqmmLaneFor(m, 5120, 17408, nax_off, 8));
+    }
+    try testing.expectEqual(VqmmLane.none, vqmmLaneFor(65, 5120, 17408, nax_on, 8)); // past every lane
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(1, 5120, 17408, nax_on, 8)); // M=1 stays qmv
     try testing.expectEqual(VqmmLane.none, vqmmLaneFor(8, 5120, 480, nax_on, 8)); // tiny-N floor holds for NAX too
 
@@ -1562,9 +1638,9 @@ test "mixedNaxShapeEnabled keeps measured q5/q6/q8 wins and rejects narrow regre
     try testing.expect(!mixedNaxShapeEnabled(8, 32, 5120));
 }
 
-test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off-M5)" {
+test "NAX host scaffolding: zero-pad to 16-row tiles + slice-back are exact (runs off-M5)" {
     // The half of runVerifyQmmNax that CAN execute without G17 hardware —
-    // the exact production helpers (naxPadTo16 / naxSliceRows) wrapped
+    // the exact production helpers (naxPadTo16Mult / naxSliceRows) wrapped
     // around STOCK qmm standing in for the NAX kernel. Pins the mlx_pad
     // axis/value plumbing (pad rows are EXACT zeros in the activation
     // dtype, real rows byte-preserved), the slice bounds, and that zero
@@ -1593,7 +1669,7 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
     try mlx.check(mlx.mlx_vector_array_get(&wsc, triple, 1));
     try mlx.check(mlx.mlx_vector_array_get(&wbi, triple, 2));
 
-    for ([_]c_int{ 9, 16 }) |m| {
+    for ([_]c_int{ 9, 16, 17, 32, 33, 48, 49, 64 }, [_]c_int{ 16, 16, 32, 32, 48, 48, 64, 64 }) |m, expected_rows| {
         const xn: usize = @intCast(m * K);
         const xbuf = try allocator.alloc(f32, xn);
         defer allocator.free(xbuf);
@@ -1605,12 +1681,12 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
         defer _ = mlx.mlx_array_free(x);
         try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
 
-        // Pad half: [1, m, K] → [16, K]; real rows byte-preserved, pad rows 0.
-        const x16 = try naxPadTo16(s, x, m, K, .bfloat16);
-        defer _ = mlx.mlx_array_free(x16);
-        const psh = mlx.getShape(x16);
+        // Pad half: [1, m, K] → [m_pad, K]; real rows byte-preserved, pad rows 0.
+        const x_pad = try naxPadTo16Mult(s, x, m, K, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_pad);
+        const psh = mlx.getShape(x_pad);
         try testing.expectEqual(@as(usize, 2), psh.len);
-        try testing.expectEqual(@as(c_int, 16), psh[0]);
+        try testing.expectEqual(expected_rows, psh[0]);
         try testing.expectEqual(K, psh[1]);
         {
             var xf = mlx.mlx_array_new();
@@ -1618,21 +1694,21 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
             var pf = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(pf);
             try mlx.check(mlx.mlx_astype(&xf, x, .float32, s));
-            try mlx.check(mlx.mlx_astype(&pf, x16, .float32, s));
+            try mlx.check(mlx.mlx_astype(&pf, x_pad, .float32, s));
             try mlx.check(mlx.mlx_array_eval(xf));
             try mlx.check(mlx.mlx_array_eval(pf));
             const xd_ = mlx.mlx_array_data_float32(xf).?;
             const pd_ = mlx.mlx_array_data_float32(pf).?;
             for (0..xn) |i| try testing.expectEqual(xd_[i], pd_[i]);
-            for (xn..@intCast(16 * K)) |i| try testing.expectEqual(@as(f32, 0.0), pd_[i]);
+            for (xn..@intCast(expected_rows * K)) |i| try testing.expectEqual(@as(f32, 0.0), pd_[i]);
         }
 
         // Slice half around stock qmm: zero rows in → exactly-zero rows out,
         // and the slice returns the first m rows byte-identically.
-        var y16 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(y16);
-        try mlx.check(mlx.mlx_quantized_matmul(&y16, x16, wq, wsc, wbi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(4), "affine", s));
-        const ym = try naxSliceRows(s, y16, m, N);
+        var y_pad = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_pad);
+        try mlx.check(mlx.mlx_quantized_matmul(&y_pad, x_pad, wq, wsc, wbi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(4), "affine", s));
+        const ym = try naxSliceRows(s, y_pad, m, expected_rows, N);
         defer _ = mlx.mlx_array_free(ym);
         const ysh = mlx.getShape(ym);
         try testing.expectEqual(@as(usize, 2), ysh.len);
@@ -1643,7 +1719,7 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
             defer _ = mlx.mlx_array_free(ff);
             var mf = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(mf);
-            try mlx.check(mlx.mlx_astype(&ff, y16, .float32, s));
+            try mlx.check(mlx.mlx_astype(&ff, y_pad, .float32, s));
             try mlx.check(mlx.mlx_astype(&mf, ym, .float32, s));
             try mlx.check(mlx.mlx_array_eval(ff));
             try mlx.check(mlx.mlx_array_eval(mf));
@@ -1651,7 +1727,222 @@ test "NAX host scaffolding: zero-pad to 16 rows + slice-back are exact (runs off
             const md = mlx.mlx_array_data_float32(mf).?;
             const mn: usize = @intCast(m * N);
             for (0..mn) |i| try testing.expectEqual(fd[i], md[i]);
-            for (mn..@intCast(16 * N)) |i| try testing.expectEqual(@as(f32, 0.0), @abs(fd[i]));
+            for (mn..@intCast(expected_rows * N)) |i| try testing.expectEqual(@as(f32, 0.0), @abs(fd[i]));
         }
     }
+}
+
+test "mtpCoarseNax: 3-bit NAX m16 matches stock quantized_matmul on MLX and Cooler and declines out-of-contract shapes" {
+    try mlx.requireGpu();
+    if (!verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const K: c_int = 256;
+    const N: c_int = 5120;
+    const gs: u32 = 64;
+    var prng = std.Random.DefaultPrng.init(0xC0A5E3);
+    const rnd = prng.random();
+
+    const s_mlx = mlx.gpuStream();
+    const w_dense = try testRandWeightBf16(rnd, &.{ N, K }, s_mlx);
+    defer _ = mlx.mlx_array_free(w_dense);
+    var q_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q_vec);
+    try mlx.check(mlx.mlx_quantize(&q_vec, w_dense, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", .{}, s_mlx));
+    var wq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wq);
+    var wsc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wsc);
+    var wbi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wbi);
+    try mlx.check(mlx.mlx_vector_array_get(&wq, q_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&wsc, q_vec, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&wbi, q_vec, 2));
+    try mlx.check(mlx.mlx_array_eval(wq));
+    try mlx.check(mlx.mlx_array_eval(wsc));
+    try mlx.check(mlx.mlx_array_eval(wbi));
+
+    const expectFiniteClose = struct {
+        fn f(got_arr: mlx.mlx_array, ref_arr: mlx.mlx_array, n_elems: usize, st: mlx.mlx_stream) !void {
+            var gf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gf);
+            var rf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rf);
+            try mlx.check(mlx.mlx_astype(&gf, got_arr, .float32, st));
+            try mlx.check(mlx.mlx_astype(&rf, ref_arr, .float32, st));
+            try mlx.check(mlx.mlx_array_eval(gf));
+            try mlx.check(mlx.mlx_array_eval(rf));
+            const gd = mlx.mlx_array_data_float32(gf).?;
+            const rd = mlx.mlx_array_data_float32(rf).?;
+            var max_diff: f32 = 0.0;
+            for (0..n_elems) |i| {
+                try testing.expect(std.math.isFinite(gd[i]) and std.math.isFinite(rd[i]));
+                const d = @abs(gd[i] - rd[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 0.125);
+        }
+    }.f;
+
+    for ([_]c_int{ 3, 4, 16, 17, 32, 48, 64 }) |m| {
+        const xn: usize = @intCast(m * K);
+        const xbuf = try allocator.alloc(f32, xn);
+        defer allocator.free(xbuf);
+        for (xbuf) |*v| v.* = rnd.float(f32) - 0.5;
+        const xshape = [_]c_int{ m, 1, K };
+        const x32 = mlx.mlx_array_new_data(xbuf.ptr, &xshape, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_array_eval(x));
+
+        const d0 = mtp_coarse_nax_dispatches;
+        const got = (try mtpCoarseNax(s_mlx, x, wq, wsc, wbi, 3, gs)) orelse return error.MtpCoarseNaxDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(d0 + 1, mtp_coarse_nax_dispatches);
+        try testing.expectEqualSlices(c_int, &.{ m, 1, N }, mlx.getShape(got));
+
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_quantized_matmul(&ref, x, wq, wsc, wbi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", s_mlx));
+        try expectFiniteClose(got, ref, @intCast(m * N), s_mlx);
+    }
+
+    // 2D [m, K] shape preservation + non-contiguous strided view parity on MLX.
+    for ([_]c_int{ 4, 17, 64 }) |m| {
+        const x2d_buf = try allocator.alloc(f32, @intCast(2 * m * K));
+        defer allocator.free(x2d_buf);
+        for (x2d_buf) |*v| v.* = rnd.float(f32) - 0.5;
+        const x2d_32 = mlx.mlx_array_new_data(x2d_buf.ptr, &.{ 2 * m, K }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x2d_32);
+        var x2d_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2d_all);
+        try mlx.check(mlx.mlx_astype(&x2d_all, x2d_32, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_array_eval(x2d_all));
+
+        // Stride-2 row slice -> non-contiguous [m, K].
+        var x_strided = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_strided);
+        try mlx.check(mlx.mlx_slice(&x_strided, x2d_all, &.{ 0, 0 }, 2, &.{ 2 * m, K }, 2, &.{ 2, 1 }, 2, s_mlx));
+
+        const got2d = (try mtpCoarseNax(s_mlx, x_strided, wq, wsc, wbi, 3, gs)) orelse return error.MtpCoarseNaxDeclined;
+        defer _ = mlx.mlx_array_free(got2d);
+        try testing.expectEqualSlices(c_int, &.{ m, N }, mlx.getShape(got2d));
+
+        var ref2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref2d);
+        try mlx.check(mlx.mlx_quantized_matmul(&ref2d, x_strided, wq, wsc, wbi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", s_mlx));
+        try expectFiniteClose(got2d, ref2d, @intCast(m * N), s_mlx);
+    }
+
+    // Cooler stream parity check with contiguous and stride-2 inputs across tile boundaries.
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer test_support.restoreEngine(was);
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+
+        const ew_dense = try testRandWeightBf16(rnd, &.{ N, K }, es);
+        defer _ = mlx.mlx_array_free(ew_dense);
+        var eq_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(eq_vec);
+        try mlx.check(mlx.mlx_quantize(&eq_vec, ew_dense, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", .{}, es));
+        var ew = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ew);
+        var esc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(esc);
+        var ebi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ebi);
+        try mlx.check(mlx.mlx_vector_array_get(&ew, eq_vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&esc, eq_vec, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&ebi, eq_vec, 2));
+        try mlx.check(mlx.mlx_array_eval(ew));
+        try mlx.check(mlx.mlx_array_eval(esc));
+        try mlx.check(mlx.mlx_array_eval(ebi));
+
+        const xbuf = try allocator.alloc(f32, @intCast(128 * K));
+        defer allocator.free(xbuf);
+        for (xbuf) |*v| v.* = rnd.float(f32) - 0.5;
+        const x32 = mlx.mlx_array_new_data(xbuf.ptr, &.{ 128, 1, K }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var ex_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ex_all);
+        try mlx.check(mlx.mlx_astype(&ex_all, x32, .bfloat16, es));
+        for ([_]c_int{ 4, 16, 17, 32, 48, 64 }) |m| {
+            const stride: c_int = if (m == 16) 1 else 2;
+            var view = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(view);
+            try mlx.check(mlx.mlx_slice(&view, ex_all, &.{ 0, 0, 0 }, 3, &.{ m * stride, 1, K }, 3, &.{ stride, 1, 1 }, 3, es));
+            const got_e = (try mtpCoarseNax(es, view, ew, esc, ebi, 3, gs)) orelse return error.MtpCoarseNaxDeclined;
+            defer _ = mlx.mlx_array_free(got_e);
+            try testing.expectEqualSlices(c_int, &.{ m, 1, N }, mlx.getShape(got_e));
+
+            var ref_e = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_e);
+            try mlx.check(mlx.mlx_quantized_matmul(&ref_e, view, ew, esc, ebi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(3), "affine", es));
+            try expectFiniteClose(got_e, ref_e, @intCast(m * N), es);
+        }
+    }
+
+    // Declines out-of-contract shapes, dtypes, and off-NAX hardware without incrementing dispatch counter.
+    const d_before_decline = mtp_coarse_nax_dispatches;
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_zeros(&x2, &.{ 2, 1, K }, 3, .bfloat16, s_mlx));
+    try testing.expect((try mtpCoarseNax(s_mlx, x2, wq, wsc, wbi, 3, gs)) == null);
+
+    for ([_][3]c_int{ .{ 65, 1, K }, .{ 5, 13, K } }) |shape| {
+        var x65 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x65);
+        try mlx.check(mlx.mlx_zeros(&x65, &shape, 3, .bfloat16, s_mlx));
+        try testing.expect((try mtpCoarseNax(s_mlx, x65, wq, wsc, wbi, 3, gs)) == null);
+    }
+
+    var x4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x4);
+    try mlx.check(mlx.mlx_zeros(&x4, &.{ 4, 1, K }, 3, .bfloat16, s_mlx));
+    try testing.expect((try mtpCoarseNax(s_mlx, x4, wq, wsc, wbi, 4, gs)) == null);
+    try testing.expect((try mtpCoarseNax(s_mlx, x4, wq, wsc, wbi, 3, 128)) == null);
+
+    // N < 5120 and N % 32 != 0.
+    for ([_]c_int{ 4096, 5136 }) |bad_n| {
+        var bw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bw);
+        var bsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bsc);
+        var bbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bbi);
+        try mlx.check(mlx.mlx_zeros(&bw, &.{ bad_n, @divExact(K * 3, 32) }, 2, .uint32, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bsc, &.{ bad_n, @divExact(K, 64) }, 2, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bbi, &.{ bad_n, @divExact(K, 64) }, 2, .bfloat16, s_mlx));
+        try testing.expect((try mtpCoarseNax(s_mlx, x4, bw, bsc, bbi, 3, gs)) == null);
+    }
+
+    // K % 128 != 0 (K = 192: multiple of gs=64 and 32, but not 128).
+    {
+        const bad_k: c_int = 192;
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        var bw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bw);
+        var bsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bsc);
+        var bbi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bbi);
+        try mlx.check(mlx.mlx_zeros(&xk, &.{ 4, 1, bad_k }, 3, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bw, &.{ N, @divExact(bad_k * 3, 32) }, 2, .uint32, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bsc, &.{ N, @divExact(bad_k, 64) }, 2, .bfloat16, s_mlx));
+        try mlx.check(mlx.mlx_zeros(&bbi, &.{ N, @divExact(bad_k, 64) }, 2, .bfloat16, s_mlx));
+        try testing.expect((try mtpCoarseNax(s_mlx, xk, bw, bsc, bbi, 3, gs)) == null);
+    }
+
+    // Off-NAX hardware gate (`sushi_device.forceMatrix(false)`).
+    {
+        const off = @import("sushi_device").forceMatrix(false);
+        defer off.end();
+        try testing.expect((try mtpCoarseNax(s_mlx, x4, wq, wsc, wbi, 3, gs)) == null);
+    }
+    try testing.expectEqual(d_before_decline, mtp_coarse_nax_dispatches);
 }

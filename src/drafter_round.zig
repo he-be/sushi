@@ -227,7 +227,7 @@ pub fn Rounds(comptime A: type) type {
         /// A full stage block (or a wider block whose chosen `rows >= default_block + 1`) whose kept rows the context
         /// already holds whole is extended by the context's continuation, as many rows again at most, inside the widest
         /// serial-exact verify. Past the drafter's sliding window (`age > drafterWindow`), a shorter neural prefix
-        /// (`rows >= 3`) also bridges into a blind-zone continuation (up to 6 extra rows, total <= `min(12, cap)`).
+        /// (`rows >= 2`) also bridges into a blind-zone continuation (up to 6 extra rows, total <= `min(12, cap)`).
         /// Adaptive stage rounds of an arch with copy rounds only.
         fn extendStage(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize) !usize {
             return extendStageWithRoom(self, allocator, ids, rows, block_len, null);
@@ -239,7 +239,7 @@ pub fn Rounds(comptime A: type) type {
             const window = drafterWindow(self.xfm);
             const full_block_ok = (rows == block_len or rows >= drafter_rows.default_block + 1) and rows > mtp_lookup.NGRAM;
             const blind_possible = if (window) |w|
-                rows >= 3 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > w)
+                rows >= 2 and (self.mtp_lookup.idx != null or self.prompt_ids_owned.len + self.generated_ids.items.len > w)
             else
                 false;
             if (!full_block_ok and !blind_possible) return rows;
@@ -2616,7 +2616,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
     try testing.expect(!(try R.blindZoneAssist(&gen, testing.allocator, &ids, &hi_conf, 2, 6, null, false)).assisted);
 }
 
-test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow and respects caps" {
+test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past drafterWindow and respects caps" {
     const State = struct {
         var exact_rows: usize = 16;
         var window: ?usize = default_drafter_window;
@@ -2698,6 +2698,12 @@ test "drafter_round: blind-zone bridge extends rows=3 only past drafterWindow an
     const ext3 = try R.extendStage(&gen, testing.allocator, &ids, 3, 6);
     try testing.expectEqual(@as(usize, 9), ext3);
     try testing.expectEqualSlices(u32, &.{ 11, 12, 13, 21, 22, 23, 24, 25, 26 }, ids[0..ext3]);
+
+    // Two committed tokens complete the four-token query for a two-row proposal.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{11});
+    ids[0..2].* = .{ 12, 13 };
+    const ext2 = try R.extendStage(&gen, testing.allocator, &ids, 2, 6);
+    try testing.expectEqualSlices(u32, &.{ 12, 13, 21, 22, 23, 24, 25, 26 }, ids[0..ext2]);
 
     // 2. Blind-zone bridge caps total rows at min(12, cap) even when cap == 16 (rows == 8 -> +4 -> 12).
     ids[0..8].* = .{ 99, 98, 97, 96, 10, 11, 12, 13 };
@@ -3269,4 +3275,58 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     }
     try testing.expectEqual(@as(usize, 10), State.sampled_calls);
     try testing.expectEqual(@as(usize, 1), State.greedy_calls);
+}
+
+test "drafter_round: resident drafter-round arches provide non-streamed SoloPolicy priors while streamed loads keep defaults" {
+    const drafter_arch = @import("arch/drafter.zig");
+    const registry = @import("arch/registry.zig");
+    const logit = struct {
+        fn f(p: f32) f32 {
+            return @log(p / (1.0 - p));
+        }
+    }.f;
+
+    const conf = [_]f32{ logit(0.75), logit(0.55), logit(0.55), logit(0.55), logit(0.55) };
+    inline for (comptime std.meta.tags(registry.Tag)) |arch_tag| {
+        const uses_rounds = comptime blk: {
+            const Mod = registry.Mod(arch_tag);
+            if (!@hasDecl(Mod, "spec_traits")) break :blk false;
+            const st = Mod.spec_traits;
+            const hk = st.head_kind orelse break :blk false;
+            break :blk hk.blockDrafter() or st.uses_drafter_rounds;
+        };
+        if (comptime uses_rounds) {
+            var xfm: Trunk = undefined;
+            xfm.arch = arch_tag;
+            xfm.arch_state = .{};
+
+            xfm.config = .{ .expert_resident = true };
+            const priors = drafter_arch.soloCostPriors(&xfm) orelse return error.MissingResidentSoloPriors;
+            try testing.expect(priors.step_ms < 5.0);
+
+            var res = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
+            res.observePlain(priors.plain_ms);
+            const res_tail_before = res.calib_tail.seen;
+            for (0..3) |_| res.observeRound(&conf, 4, 1, 1.5, priors.plain_ms + 1.5);
+            try testing.expectEqual(@as(?u32, null), res.draftLimit());
+            try testing.expect(!std.mem.eql(f32, &res_tail_before, &res.calib_tail.seen));
+
+            xfm.config = .{ .expert_resident = false };
+            try testing.expectEqual(@as(?drafter_rows.CostPriors, null), drafter_arch.soloCostPriors(&xfm));
+
+            var streamed = drafter_rows.Policy.initWithPriors(.{}, 5, null);
+            const str_tail_before = streamed.calib_tail.seen;
+            for (0..3) |_| streamed.observeRound(&conf, 4, 1, 6.0, 55.0);
+            try testing.expect(streamed.draftLimit() != null);
+            try testing.expectEqualSlices(f32, &str_tail_before, &streamed.calib_tail.seen);
+        }
+    }
+}
+
+test "drafter planner: resident loop priors scale with visits" {
+    const registry = @import("arch/registry.zig");
+    inline for (comptime std.meta.tags(registry.Tag)) |tag| {
+        const D = registry.Mod(tag).drafter;
+        if (@hasDecl(D, "testLoopCostPriors")) try D.testLoopCostPriors();
+    }
 }

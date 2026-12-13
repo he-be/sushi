@@ -287,3 +287,12 @@ test "exl3 project_rows: row-32 segmented dispatch selection and epilogue routin
 test "exl3 project_rows: freeZeroedArrays clears freed slots so caller defer free is idempotent" {
     try @import("project_rows_test.zig").testCase23();
 }
+test "exl3 project_rows: NAX walk double buffers its chunk staging without growing tgm" {
+    try @import("project_rows_test.zig").testCase24();
+}
+test "exl3 project_rows: joined INT8 routes and fallback gates through 64 rows" {
+    try @import("project_rows_test.zig").testCase25();
+}
+test "exl3 project_rows: sealed Cooler joined INT8 dense and stacked parity through 64 rows" {
+    try @import("project_rows_test.zig").testCase26();
+}

@@ -2,6 +2,7 @@
 //! projections, QSA dispatch, and joined decode/verify attention & GDN row projections.
 
 const std = @import("std");
+const testing = std.testing;
 const sushi_exl3 = @import("sushi_exl3");
 const mlx = @import("../mlx.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -637,7 +638,7 @@ fn gatedFullAttnImpl(
             if (try qwen4_qsa.qsaBatchedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |gathered| {
                 _ = mlx.mlx_array_free(attn_out_b);
                 attn_out_b = gathered;
-            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null) {
+            } else if (self.arch_state.qwen4.model != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and batchedAttnUsesPerSlot(&self.config, mlx.engine.isStream(self.s), nax_gate.verifyQmmNaxAvailable())) {
                 // Cooler has no fused array-mask SDPA kernel for `.vector` rows; when all slots
                 // are below QSA budget (no `qsa_blocks` / `qsa_mask`), run unpadded per-slot
                 // SDPA on each slot's exact KV slice and stack back to `[N, H, S, D]` while
@@ -950,6 +951,441 @@ fn applyAttnOutProj(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) 
 
 pub const VerifyRowsKind = enum { attention, gdn };
 
+// Host grouping is independent of the four KV sets bound per Metal dispatch.
+pub const ATTN_PROJECTED_BATCH_MAX = 16;
+
+/// Cheap pre-filter for `qwen4AttnProjectedBatch`: reports whether a single slot with `seq_len`
+/// can join an equal-width `qsa256_qsplit_slots` sub-batch without touching any GPU state.
+pub fn qwen4AttnSlotBatchEligible(self: *const Trunk, ctx: *const ForwardCtx, fa: *const FullAttnWeights, seq_len: c_int) bool {
+    if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
+    const cfg = &self.config;
+    if (@as(c_int, @intCast(cfg.head_dim)) != 256 or fa.idx_qk_w.ctx == null) return false;
+    if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
+    if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !qwen4_qsa_gather.qsaGatherEnabled()) return false;
+    if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
+    if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(true, seq_len)) return false;
+    const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
+    if (ratio <= 0) return false;
+    const budget: c_int = @intCast(cfg.indexer_budget);
+    if (ctx.cache.config.scheme != .affine) return false;
+    if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or ctx.arch_ctx.qwen4.mrope_cos_cur != null) return false;
+    const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
+    if (budget > 0 and cache_len < budget + ratio - 1) return false;
+    return true;
+}
+
+/// Whether two already-eligible slots can share one `qwen4AttnProjectedBatch` launch.
+pub fn qwen4AttnSlotsCompatible(self: *const Trunk, a: *const ForwardCtx, b: *const ForwardCtx) bool {
+    return std.meta.eql(a.cache.config, b.cache.config) and
+        qwen4_qsa.qsaAdaptiveNsplit(self, a) == qwen4_qsa.qsaAdaptiveNsplit(self, b);
+}
+
+/// Equal-width projected attention. Prepare each cache once, then dispatch sparse
+/// chunks and gate contiguous projection rows together. False means no mutation.
+pub fn qwen4AttnProjectedBatch(
+    self: *Trunk,
+    ctxs: []const *ForwardCtx,
+    inputs: []const mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    entries: []const *SSMCacheEntry,
+    generations: []const u64,
+    widths: []const c_int,
+    offsets: []const c_int,
+    layer: u32,
+    projections: *const AttnVerifyInputs,
+    is_prefill: bool,
+    out_flat: []mlx.mlx_array,
+) !bool {
+    const n = inputs.len;
+    if (n < 2 or n > ATTN_PROJECTED_BATCH_MAX) return false;
+    if (ctxs.len != n or entries.len != n or generations.len != n or widths.len != n or offsets.len != n or out_flat.len != n) return false;
+    if (!mlx.streamIsGpu(self.s) or self.arch_state.qwen4.model == null) return false;
+    const cfg = &self.config;
+    const hd: c_int = @intCast(cfg.head_dim);
+    if (hd != 256 or fa.idx_qk_w.ctx == null) return false;
+    if (qwen4Standin().attn_qsa or qwen4Standin().attn_sdpa or qwen4_common.qwen4_trace != null) return false;
+    if (!qwen4_qsa_attn.qsaBatchedSlotsEnabled() or !qwen4_qsa_attn.qsaAttnKernelEnabled() or !qwen4_qsa_gather.qsaGatherEnabled()) return false;
+    if (fa.q_norm.ctx == null or fa.k_norm.ctx == null or self.scalars.rms_eps_arr.ctx == null) return false;
+
+    const seq_len = widths[0];
+    if (seq_len < 1 or seq_len >= FUSED256_MIN_Q_LEN or !qsaSparseAttnServes(true, seq_len)) return false;
+    const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
+    if (ratio <= 0) return false;
+    const budget: c_int = @intCast(cfg.indexer_budget);
+    const adaptive_nsplit = qwen4_qsa.qsaAdaptiveNsplit(self, ctxs[0]);
+    const kv_cfg0 = ctxs[0].cache.config;
+    if (kv_cfg0.scheme != .affine) return false;
+    if (projections.q.ctx == null or projections.k.ctx == null or projections.v.ctx == null) return false;
+    const qsh = mlx.getShape(projections.q);
+    const ksh = mlx.getShape(projections.k);
+    const vsh = mlx.getShape(projections.v);
+    if (qsh.len != 3 or ksh.len != 3 or vsh.len != 3) return false;
+    const proj_len = @min(qsh[1], @min(ksh[1], vsh[1]));
+    for (ctxs, widths, offsets) |ctx, w, off| {
+        if (w != seq_len or off < 0 or off + seq_len > proj_len) return false;
+        if (ctx.batch_slots != null or ctx.batch_rope_offsets != null or ctx.arch_ctx.qwen4.mrope_cos_cur != null) return false;
+        if (!std.meta.eql(ctx.cache.config, kv_cfg0)) return false;
+        if (qwen4_qsa.qsaAdaptiveNsplit(self, ctx) != adaptive_nsplit) return false;
+        const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
+        if (budget > 0 and cache_len < budget + ratio - 1) return false;
+    }
+
+    const prev_gen = self.fwd_gen;
+    defer self.fwd_gen = prev_gen;
+    var built: usize = 0;
+    errdefer for (out_flat[0..built]) |*o| {
+        if (o.ctx != null) _ = mlx.mlx_array_free(o.*);
+        o.* = .{ .ctx = null };
+    };
+
+    defer for (ctxs) |ctx| {
+        if (ctx.arch_ctx.qwen4.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_mask);
+        ctx.arch_ctx.qwen4.qsa_mask = .{ .ctx = null };
+        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.arch_ctx.qwen4.qsa_blocks);
+        ctx.arch_ctx.qwen4.qsa_blocks = .{ .ctx = null };
+    };
+
+    const h_count: c_int = @intCast(cfg.num_attention_heads);
+    const kv_h: c_int = @intCast(cfg.num_key_value_heads);
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.query_pre_attn_scalar)));
+    const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
+    const flat_shape = [_]c_int{ 1, seq_len, h_count * hd };
+    const use_yarn = self.yarnActive();
+    const rope_family: usize = if (use_yarn) 1 else 0;
+    const rope_base = mlx.mlx_optional_float{
+        .value = cfg.rope_theta,
+        .has_value = !use_yarn,
+    };
+    const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
+    const rope_mscale: f32 = if (use_yarn) cfg.yarn_attention_factor else 1.0;
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+
+    var q_ropes: [ATTN_PROJECTED_BATCH_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (q_ropes[0..n]) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var gates: [ATTN_PROJECTED_BATCH_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (gates[0..n]) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var q_gate_rs: [ATTN_PROJECTED_BATCH_MAX]?mlx.mlx_array = @splat(null);
+    defer for (q_gate_rs[0..n]) |opt| {
+        if (opt) |a| _ = mlx.mlx_array_free(a);
+    };
+    var kv_views: [ATTN_PROJECTED_BATCH_MAX]DenseKVView = undefined;
+    var kv_inited: usize = 0;
+    defer for (kv_views[0..kv_inited]) |*v| v.deinit();
+
+    for (inputs, entries, generations, 0..) |input, entry, generation, i| {
+        self.fwd_gen = generation;
+        const ctx = ctxs[i];
+        const cache_len: c_int = @intCast(ctx.moe_seq_offset.*);
+        ctx.arch_ctx.qwen4.qsa_mask = try qwen4_qsa.qsaMask(self, ctx, input, fa, entry, layer, cache_len, 0, 1, seq_len);
+
+        var values = try projections.slice(self.s, offsets[i], seq_len);
+        defer values.deinit();
+
+        var queries = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(queries);
+        if (cfg.attn_output_gate) {
+            const q_gate_shape = [_]c_int{ 1, seq_len, h_count, hd * 2 };
+            var qgr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(qgr);
+            try mlx.check(mlx.mlx_reshape(&qgr, values.q, &q_gate_shape, 4, self.s));
+            var split_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(split_vec);
+            try mlx.check(mlx.mlx_split(&split_vec, qgr, 2, -1, self.s));
+            if (mlx.mlx_vector_array_size(split_vec) != 2) return error.UnexpectedSplitCount;
+            try mlx.check(mlx.mlx_vector_array_get(&queries, split_vec, 0));
+            var g_arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(g_arr);
+            try mlx.check(mlx.mlx_vector_array_get(&g_arr, split_vec, 1));
+            gates[i] = g_arr;
+            q_gate_rs[i] = qgr;
+        } else {
+            const q_shape = [_]c_int{ 1, seq_len, h_count, hd };
+            try mlx.check(mlx.mlx_reshape(&queries, values.q, &q_shape, 4, self.s));
+        }
+
+        const kv_shape = [_]c_int{ 1, seq_len, kv_h, hd };
+        var k_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_r);
+        var v_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_r);
+        try mlx.check(mlx.mlx_reshape(&k_r, values.k, &kv_shape, 4, self.s));
+        try mlx.check(mlx.mlx_reshape(&v_r, values.v, &kv_shape, 4, self.s));
+        var v_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_t);
+        try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, self.s));
+
+        const eff_off: c_int = cache_len + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        var k_rope = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_rope);
+        const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
+        if (try fusedQkNormRope256(self.s, q_gate_rs[i] orelse queries, k_r, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) |pair| {
+            q_ropes[i] = pair[0];
+            _ = mlx.mlx_array_free(k_rope);
+            k_rope = pair[1];
+        } else {
+            const q_normed = try self.rmsNorm(queries, fa.q_norm);
+            defer _ = mlx.mlx_array_free(q_normed);
+            const k_normed = try self.rmsNorm(k_r, fa.k_norm);
+            defer _ = mlx.mlx_array_free(k_normed);
+            var q_t = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_t);
+            var k_t = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_t);
+            try mlx.check(mlx.mlx_transpose_axes(&q_t, q_normed, &perm, 4, self.s));
+            try mlx.check(mlx.mlx_transpose_axes(&k_t, k_normed, &perm, 4, self.s));
+            var qr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(qr);
+            try mlx.check(mlx.mlx_fast_rope(&qr, q_t, rope_dims, false, rope_base, 1.0, eff_off, rope_freqs, self.s));
+            try mlx.check(mlx.mlx_fast_rope(&k_rope, k_t, rope_dims, false, rope_base, 1.0, eff_off, rope_freqs, self.s));
+            if (use_yarn) try yarnScaleQK(self, &qr, &k_rope);
+            q_ropes[i] = qr;
+        }
+        kv_views[i] = try ctx.cache.updatePacked(layer, k_rope, v_t, self.s, 0);
+        kv_inited = i + 1;
+    }
+
+    var blocks: [ATTN_PROJECTED_BATCH_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
+    var can_batch = true;
+    for (ctxs, 0..) |ctx, i| {
+        const blk = ctx.arch_ctx.qwen4.qsa_blocks;
+        const msk = ctx.arch_ctx.qwen4.qsa_mask;
+        const kv_len = kv_views[i].kShape()[2];
+        if (blk.ctx == null or msk.ctx != null or !kv_views[i].has_quant_triple or (budget > 0 and kv_len - seq_len < budget + ratio - 1)) {
+            can_batch = false;
+            break;
+        }
+        blocks[i] = blk;
+    }
+
+    while (can_batch and built < n) {
+        const start = built;
+        const end = start + qwen4_qsa_attn.slotsChunk(n - start);
+        const stacked_q = try Trunk.concatAxis0(self.s, q_ropes[start..end]);
+        defer _ = mlx.mlx_array_free(stacked_q);
+        var batched_out = (try qwen4_qsa_attn.qsaBatchedSlotsAttn(self.s, stacked_q, kv_views[start..end], blocks[start..end], ratio, attn_scale, adaptive_nsplit)) orelse break;
+        defer _ = mlx.mlx_array_free(batched_out);
+        for (ctxs[start..end]) |ctx| ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+        if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
+
+        // A contiguous span exposes all gates as one strided view of the joined
+        // Q projection. Avoid concatenating gates or launching sigmoid per slot.
+        const contiguous = for (start + 1..end) |i| {
+            if (offsets[i] != offsets[i - 1] + seq_len) break false;
+        } else true;
+        if (cfg.attn_output_gate and contiguous) {
+            const count: c_int = @intCast(end - start);
+            var span = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(span);
+            try mlx.check(mlx.mlx_slice(&span, projections.q, &.{ 0, offsets[start], 0 }, 3, &.{ 1, offsets[start] + count * seq_len, qsh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var pack = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pack);
+            try mlx.check(mlx.mlx_reshape(&pack, span, &.{ count, seq_len, h_count, hd * 2 }, 4, self.s));
+            var gate = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gate);
+            try mlx.check(mlx.mlx_slice(&gate, pack, &.{ 0, 0, 0, hd }, 4, &.{ count, seq_len, h_count, hd * 2 }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
+            var no_pack: ?mlx.mlx_array = null;
+            const flat = try gatedAttnTailWithGatePack(self, &batched_out, &gate, &no_pack, fa, .{ count, seq_len, flat_shape[2] }, true, false);
+            defer _ = mlx.mlx_array_free(flat);
+            for (start..end) |i| {
+                const j: c_int = @intCast(i - start);
+                var slot = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(slot);
+                try mlx.check(mlx.mlx_slice(&slot, flat, &.{ j, 0, 0 }, 3, &.{ j + 1, seq_len, flat_shape[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                out_flat[i] = slot;
+                built += 1;
+            }
+        } else {
+            for (start..end) |i| {
+                const j: c_int = @intCast(i - start);
+                var attn_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(attn_i);
+                try mlx.check(mlx.mlx_slice(&attn_i, batched_out, &.{ j, 0, 0, 0 }, 4, &.{ j + 1, h_count, seq_len, hd }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
+                out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true);
+                built += 1;
+            }
+        }
+    }
+    if (built == n) return true;
+
+    // Fallback: finish each already-prepared slot with its solo attention arm (no duplicate KV append).
+    const none_mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none_mask);
+    for (ctxs[built..], built..) |ctx, i| {
+        const kv_view = &kv_views[i];
+        const kv_len = kv_view.kShape()[2];
+        var attn_out = mlx.mlx_array_new();
+        defer if (attn_out.ctx != null) {
+            _ = mlx.mlx_array_free(attn_out);
+        };
+        if (ctx.arch_ctx.qwen4.qsa_blocks.ctx != null or ctx.arch_ctx.qwen4.qsa_mask.ctx != null) {
+            var gathered: ?mlx.mlx_array = null;
+            const qsa_ok = ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null;
+            if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
+                gathered = try qsaAlignedSparseAttnWith(self.s, q_ropes[i], kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, budget, adaptive_nsplit);
+                if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
+            }
+            if (gathered == null and qsa_ok and seq_len == 1) {
+                gathered = try qsaDecodeGatherAttn(self.s, q_ropes[i], kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
+                if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 2;
+            }
+            if (gathered == null and qsa_ok and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN) {
+                gathered = try qsaVerifyGatherAttn(self.s, q_ropes[i], kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
+                if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 4;
+            }
+            if (gathered) |g| {
+                ctx.arch_ctx.qwen4.qsa_arms.noteGather(seq_len);
+                _ = mlx.mlx_array_free(attn_out);
+                attn_out = g;
+            } else {
+                ctx.arch_ctx.qwen4.qsa_arms.note(.mask);
+                try kv_view.dense(self.s);
+                if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 16;
+                if (ctx.arch_ctx.qwen4.qsa_mask.ctx == null) ctx.arch_ctx.qwen4.qsa_mask = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, kv_len, ratio);
+                if (try fusedSdpa256Masked(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_mask)) |fused| {
+                    _ = mlx.mlx_array_free(attn_out);
+                    attn_out = fused;
+                } else if (try splitMaskedSdpa256(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_mask)) |split_out| {
+                    _ = mlx.mlx_array_free(attn_out);
+                    attn_out = split_out;
+                } else {
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "array", ctx.arch_ctx.qwen4.qsa_mask, .{ .ctx = null }, false, self.s));
+                }
+            }
+        } else if (is_prefill) {
+            try kv_view.dense(self.s);
+            if (try splitCausalSdpa(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale)) |split_out| {
+                _ = mlx.mlx_array_free(attn_out);
+                attn_out = split_out;
+            } else {
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_ropes[i], kv_view.k), self.s));
+            }
+        } else {
+            try kv_view.dense(self.s);
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+        }
+        out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_out, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true);
+        built = i + 1;
+    }
+    return true;
+}
+
+/// Dispatches projected attention for all `inputs[0..n]`, sub-batching every equal-width group
+/// of `2..ATTN_PROJECTED_BATCH_MAX` compatible eligible slots into `qwen4AttnProjectedBatch` and
+/// finishing any singleton or ineligible slot via solo `qwen4AttnProjected`.
+/// When `is_prefill_override` is null, each slot/group derives `is_prefill = width > 1` and sets
+/// `self.spec_capture_ssm = width >= 2` (matching `verifyRowsJoinedMixed`).
+pub fn qwen4AttnProjectedSubBatched(
+    self: *Trunk,
+    ctxs: []const *ForwardCtx,
+    inputs: []const mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    entries: []const *SSMCacheEntry,
+    generations: []const u64,
+    widths: []const c_int,
+    layer: u32,
+    projections: *const AttnVerifyInputs,
+    is_prefill_override: ?bool,
+    out_flat: []mlx.mlx_array,
+) !void {
+    const n = inputs.len;
+    std.debug.assert(n <= MAX_BATCH_ROWS);
+    std.debug.assert(ctxs.len == n and entries.len == n and generations.len == n and widths.len == n and out_flat.len == n);
+    var offsets: [MAX_BATCH_ROWS]c_int = @splat(0);
+    var offset: c_int = 0;
+    for (widths[0..n], 0..) |wi, i| {
+        offsets[i] = offset;
+        offset += wi;
+    }
+    const prev_cap = self.spec_capture_ssm;
+    defer self.spec_capture_ssm = prev_cap;
+    const prev_gen = self.fwd_gen;
+    defer self.fwd_gen = prev_gen;
+
+    var done: [MAX_BATCH_ROWS]bool = @splat(false);
+    errdefer for (0..n) |k| {
+        if (done[k]) {
+            if (out_flat[k].ctx != null) _ = mlx.mlx_array_free(out_flat[k]);
+            out_flat[k] = .{ .ctx = null };
+        }
+    };
+    if (n >= 2) {
+        const max_slots = ATTN_PROJECTED_BATCH_MAX;
+        var eligible: [MAX_BATCH_ROWS]bool = @splat(false);
+        for (ctxs, widths[0..n], 0..) |ctx, wi, i| {
+            eligible[i] = qwen4AttnSlotBatchEligible(self, ctx, fa, wi);
+        }
+        for (0..n) |i| {
+            if (done[i] or !eligible[i]) continue;
+            const target_w = widths[i];
+            // Set spec_capture_ssm for this width BEFORE testing qwen4AttnSlotsCompatible
+            // (which reads self.spec_capture_ssm via qsaAdaptiveNsplit).
+            if (is_prefill_override == null) self.spec_capture_ssm = target_w >= 2;
+            var g_idx: [max_slots]usize = undefined;
+            var g_ctxs: [max_slots]*ForwardCtx = undefined;
+            var g_inputs: [max_slots]mlx.mlx_array = undefined;
+            var g_entries: [max_slots]*SSMCacheEntry = undefined;
+            var g_gens: [max_slots]u64 = undefined;
+            var g_widths: [max_slots]c_int = undefined;
+            var g_offsets: [max_slots]c_int = undefined;
+            var g_len: usize = 0;
+            for (i..n) |j| {
+                if (!done[j] and eligible[j] and widths[j] == target_w and qwen4AttnSlotsCompatible(self, ctxs[i], ctxs[j])) {
+                    g_idx[g_len] = j;
+                    g_ctxs[g_len] = ctxs[j];
+                    g_inputs[g_len] = inputs[j];
+                    g_entries[g_len] = entries[j];
+                    g_gens[g_len] = generations[j];
+                    g_widths[g_len] = widths[j];
+                    g_offsets[g_len] = offsets[j];
+                    g_len += 1;
+                    if (g_len == max_slots) break;
+                }
+            }
+            if (g_len < 2) continue;
+            var sub_flat: [max_slots]mlx.mlx_array = @splat(.{});
+            defer for (sub_flat[0..g_len]) |v| {
+                if (v.ctx != null) _ = mlx.mlx_array_free(v);
+            };
+            const grp_prefill = is_prefill_override orelse (target_w > 1);
+            if (try qwen4AttnProjectedBatch(
+                self,
+                g_ctxs[0..g_len],
+                g_inputs[0..g_len],
+                fa,
+                g_entries[0..g_len],
+                g_gens[0..g_len],
+                g_widths[0..g_len],
+                g_offsets[0..g_len],
+                layer,
+                projections,
+                grp_prefill,
+                sub_flat[0..g_len],
+            )) {
+                for (0..g_len) |k| {
+                    out_flat[g_idx[k]] = sub_flat[k];
+                    sub_flat[k] = .{ .ctx = null };
+                    done[g_idx[k]] = true;
+                }
+            }
+        }
+    }
+    for (inputs, entries, generations, 0..) |input, entry, generation, i| {
+        if (done[i]) continue;
+        if (is_prefill_override == null) self.spec_capture_ssm = widths[i] >= 2;
+        var values = try projections.slice(self.s, offsets[i], widths[i]);
+        defer values.deinit();
+        self.fwd_gen = generation;
+        const ctx = ctxs[i];
+        const slot_prefill = is_prefill_override orelse (widths[i] > 1);
+        out_flat[i] = try qwen4AttnProjected(self, ctx, input, fa, entry, layer, @intCast(ctx.moe_seq_offset.*), 0, 1, widths[i], slot_prefill, &values, true);
+        done[i] = true;
+    }
+}
+
 /// `decode`: every input is one slot's single-token tick (`forwardQwen4DecodeRows`), not a verify block.
 pub fn verifyRowsJoined(
     self: *Trunk,
@@ -1077,23 +1513,16 @@ pub fn verifyRowsJoined(
     defer for (flat[0..inputs.len]) |value| {
         if (value.ctx != null) _ = mlx.mlx_array_free(value);
     };
-    var offset: c_int = 0;
-    for (inputs, entries, generations, 0..) |input, entry, generation, i| {
-        flat[i] = switch (kind) {
-            .attention => blk: {
-                var values = try projections.slice(self.s, offset, widths[i]);
-                defer values.deinit();
-                self.fwd_gen = generation;
-                const ctx = ctxs[i];
-                break :blk try qwen4AttnProjected(self, ctx, input, w, entry, @intCast(layer), @intCast(ctx.moe_seq_offset.*), 0, 1, widths[i], !decode, &values, true);
-            },
-            .gdn => blk: {
-                const values = try projections.slice(self.s, offset, widths[i]);
-                self.fwd_gen = generation;
-                break :blk try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], !decode, values, true);
-            },
-        };
-        offset += widths[i];
+    if (kind == .attention) {
+        try qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, !decode, flat[0..inputs.len]);
+    } else {
+        var offset: c_int = 0;
+        for (inputs, entries, generations, 0..) |input, entry, generation, i| {
+            const values = try projections.slice(self.s, offset, widths[i]);
+            self.fwd_gen = generation;
+            flat[i] = try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], !decode, values, true);
+            offset += widths[i];
+        }
     }
     const out: *const Linear = switch (kind) {
         .attention => &w.o,
@@ -1121,7 +1550,7 @@ pub fn verifyRowsJoined(
         for (result[0..built]) |value| _ = mlx.mlx_array_free(value);
         self.allocator.free(result);
     }
-    offset = 0;
+    var offset: c_int = 0;
     for (inputs, 0..) |_, i| {
         if (projected) |value| {
             result[i] = mlx.mlx_array_new();
@@ -1203,4 +1632,34 @@ pub fn gatedDeltaNet(
     is_prefill: bool,
 ) !mlx.mlx_array {
     return qwen4_gdn.gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+}
+
+/// Below 1024 KV tokens the stacked arm pads/stacks KV and builds a
+/// per-layer additive mask. On Cooler (`on_engine`), there is no fused
+/// array-mask SDPA kernel for `.vector` rows so per-slot SDPA always wins.
+/// On legacy MLX (`!on_engine`), NAX Macs at `head_dim == 256` (both
+/// `qwen4_exp` and `qwen4_moe` full-attention layers) also beat the stacked
+/// arm even below 1024 KV (mlx-serve #1666); non-NAX and non-256 keep the
+/// stacked arm. The caller keeps the QSA pad-waste cap intact by only taking
+/// this arm when no QSA mask is active.
+pub fn batchedAttnUsesPerSlot(cfg: *const trunk_mod.ModelConfig, on_engine: bool, nax: bool) bool {
+    if (on_engine) return true;
+    const is_qwen4 = std.mem.eql(u8, cfg.model_type, "qwen4_exp") or std.mem.eql(u8, cfg.model_type, "qwen4_moe") or std.mem.eql(u8, cfg.model_type, "qwen4_moe_text");
+    return is_qwen4 and nax and cfg.head_dim == 256;
+}
+
+test "batchedAttnUsesPerSlot: Cooler always uses per-slot; legacy MLX engages per-slot on NAX hd=256 only" {
+    var cfg256 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 256 };
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
+    cfg256.model_type = "qwen4_moe";
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, true, false));
+    try testing.expect(batchedAttnUsesPerSlot(&cfg256, false, true));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg256, false, false));
+    var cfg128 = trunk_mod.ModelConfig{ .model_type = "qwen4_exp", .head_dim = 128 };
+    try testing.expect(batchedAttnUsesPerSlot(&cfg128, true, false));
+    try testing.expect(!batchedAttnUsesPerSlot(&cfg128, false, true));
+    var other = trunk_mod.ModelConfig{ .model_type = "llama", .head_dim = 256 };
+    try testing.expect(!batchedAttnUsesPerSlot(&other, false, true));
 }

@@ -14,6 +14,38 @@ pub const SushiMetallibs = struct {
     ship: std.Build.LazyPath,
     /// Test/ubench library stitching the exact same precompiled shipping parts plus `test_kernels` (~16 fns).
     with_tests: std.Build.LazyPath,
+    /// Build-time Metal source generator executable reused by `addLiteMetallib` and `insight air`.
+    gen_exe: *std.Build.Step.Compile,
+    /// Build-time JSON manifest mapping stock units, flags, and generated kernels (`sushi.metallib.manifest.json`).
+    manifest: std.Build.LazyPath,
+};
+
+pub const LiteArch = enum { all, shared, dsv41, qwen4 };
+
+const custom_metal_flags = [_][]const u8{
+    "xcrun",
+    "-sdk",
+    "macosx",
+    "metal",
+    "-x",
+    "metal",
+    "-Wall",
+    "-Wextra",
+    "-fmetal-math-mode=safe",
+    "-Wno-c++17-extensions",
+    "-Wno-c++20-extensions",
+    "-Wmetal-addr-spaces",
+    "-mmacosx-version-min=26.2",
+};
+
+const custom_warn_suppress = [_][]const u8{
+    "-Wno-unused-parameter",
+    "-Wno-unused-variable",
+    "-Wno-sign-compare",
+    "-Wno-unused-function",
+    "-Wno-unused-but-set-variable",
+    "-Wno-unused-but-set-parameter",
+    "-Wno-sometimes-uninitialized",
 };
 
 pub fn addSushiMetallib(
@@ -32,21 +64,6 @@ pub fn addSushiMetallib(
         "-Wall",
         "-Wextra",
         "-fno-fast-math",
-        "-Wno-c++17-extensions",
-        "-Wno-c++20-extensions",
-        "-Wmetal-addr-spaces",
-        "-mmacosx-version-min=26.2",
-    };
-    const custom_metal_flags = [_][]const u8{
-        "xcrun",
-        "-sdk",
-        "macosx",
-        "metal",
-        "-x",
-        "metal",
-        "-Wall",
-        "-Wextra",
-        "-fmetal-math-mode=safe",
         "-Wno-c++17-extensions",
         "-Wno-c++20-extensions",
         "-Wmetal-addr-spaces",
@@ -177,7 +194,7 @@ pub fn addSushiMetallib(
         const compile = b.addSystemCommand(&custom_metal_flags);
         compile.setName(b.fmt("metal sushi_{s}.metal", .{unit}));
         if (!std.mem.startsWith(u8, unit, "ops_")) {
-            compile.addArgs(&.{ "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-parameter", "-Wno-sometimes-uninitialized" });
+            compile.addArgs(&custom_warn_suppress);
         }
         compile.addFileArg2(metal_src, .{});
         compile.addArg("-o");
@@ -208,16 +225,92 @@ pub fn addSushiMetallib(
     const test_metal_src = gen_test_run.addOutputFileArg2("sushi_test_kernels.metal", .{});
     const compile_test = b.addSystemCommand(&custom_metal_flags);
     compile_test.setName("metal sushi_test_kernels.metal");
-    compile_test.addArgs(&.{ "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-parameter", "-Wno-sometimes-uninitialized" });
+    compile_test.addArgs(&custom_warn_suppress);
     compile_test.addFileArg2(test_metal_src, .{});
     compile_test.addArg("-o");
     const test_part = compile_test.addOutputFileArg2("sushi_gen_test_kernels.metallib", .{});
     link_tests.addFileArg2(test_part, .{});
+
+    const gen_manifest_run = b.addRunArtifact(gen_exe);
+    gen_manifest_run.setName("generate sushi.metallib.manifest.json");
+    gen_manifest_run.addArg("--manifest");
+    const manifest_path = gen_manifest_run.addOutputFileArg2("sushi.metallib.manifest.json", .{});
 
     link.addArg("-o");
     link_tests.addArg("-o");
     return .{
         .ship = link.addOutputFileArg2("sushi.metallib", .{}),
         .with_tests = link_tests.addOutputFileArg2("sushi.metallib", .{}),
+        .gen_exe = gen_exe,
+        .manifest = manifest_path,
     };
+}
+
+/// Compiles and stitches ONLY the custom `.metal` units required by `litegpu-test` for `lite_arch`,
+/// skipping all 16 heavy stock MLX `.metal` units and every unrelated architecture unit.
+pub fn addLiteMetallib(
+    b: *std.Build,
+    gen_exe: *std.Build.Step.Compile,
+    lite_arch: LiteArch,
+    built_archs: []const []const u8,
+) std.Build.LazyPath {
+    const shared_units = [_][]const u8{
+        "ops_all",
+        "shared_simd",
+        "exl3_simd",
+        "exl3_fz_simd_p0of2",
+        "exl3_fz_simd_p1of2",
+        "exl3_fz_nax_p0of2",
+        "exl3_fz_nax_p1of2",
+        "exl3_rows_nax_p0of2",
+        "exl3_rows_nax_p1of2",
+        "exl3_gemm_nax",
+    };
+
+    var units: std.ArrayList([]const u8) = .empty;
+    if (lite_arch == .all or lite_arch == .shared) {
+        units.appendSlice(b.allocator, &shared_units) catch @panic("OOM");
+    }
+    if (lite_arch == .qwen4) {
+        units.append(b.allocator, "shared_simd") catch @panic("OOM");
+    }
+    const arch_list: []const []const u8 = switch (lite_arch) {
+        .all => &.{ "dsv41", "qwen4" },
+        .shared => &.{},
+        .dsv41 => &.{"dsv41"},
+        .qwen4 => &.{"qwen4"},
+    };
+    for (arch_list) |arch_name| {
+        if (built_archs.len > 0) {
+            var included = false;
+            for (built_archs) |a| included = included or std.mem.eql(u8, a, arch_name);
+            if (!included) continue;
+        }
+        const mpath = b.fmt("src/{s}/metallib.zig", .{arch_name});
+        deps.buildRootHandle(b).access(b.graph.io, mpath, .{}) catch continue;
+        units.append(b.allocator, b.fmt("arch_{s}_simd", .{arch_name})) catch @panic("OOM");
+        units.append(b.allocator, b.fmt("arch_{s}_nax", .{arch_name})) catch @panic("OOM");
+    }
+
+    const gen_run = b.addRunArtifact(gen_exe);
+    gen_run.setName(b.fmt("generate litegpu ({s}) metallib sources", .{@tagName(lite_arch)}));
+    const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
+    link.setName(b.fmt("metallib stitch litegpu_{s}.metallib", .{@tagName(lite_arch)}));
+
+    for (units.items) |unit| {
+        gen_run.addArg(unit);
+        const metal_src = gen_run.addOutputFileArg2(b.fmt("sushi_{s}.metal", .{unit}), .{});
+        const compile = b.addSystemCommand(&custom_metal_flags);
+        compile.setName(b.fmt("metal sushi_{s}.metal", .{unit}));
+        if (!std.mem.startsWith(u8, unit, "ops_")) {
+            compile.addArgs(&custom_warn_suppress);
+        }
+        compile.addFileArg2(metal_src, .{});
+        compile.addArg("-o");
+        const part = compile.addOutputFileArg2(b.fmt("sushi_gen_{s}.metallib", .{unit}), .{});
+        link.addFileArg2(part, .{});
+    }
+
+    link.addArg("-o");
+    return link.addOutputFileArg2(b.fmt("litegpu_{s}.metallib", .{@tagName(lite_arch)}), .{});
 }

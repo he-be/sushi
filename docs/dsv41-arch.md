@@ -19,6 +19,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](
   Engram gathers (inline `RowCache.tryReadCached` fast path when hot), fused per-row RoPE + KV-ring updates
   (`ropeKvRingInPlace`), deferred logit evaluation (`forwardRowsDeferred`), and overlapped `route_spec` + partial redo
   + lookahead prefetch up to `DECODE_ROWS_MAX` (16) rows (`passLayerRows`).
+- Joined MLA accepts up to 64 verify rows in one output. Each unpacked NAX MS4 split and merge handles up to
+  four slots and 32 rows. Eight slots of eight rows use two dispatch pairs with separate FP32 partials.
+  A lone tail slot and incompatible chunks use per-slot spans. The scheduler sets admission separately.
 - Off, by name: `--kv-quant` (the state is the activation dtype;
   `kvCacheFor` answers dense; a launch `--kv-quant`, `--qwen-gdn 16` or `--mtp-head-kv-quant` refuses the load, a settings `kv_quant` is ignored with one line). The prefix cache reuses a prompt's prefix ([below](#prefix-cache)). Speculative decoding is DSpark
   ([below](#dspark)), the checkpoint's own drafter, on by default like every served MTP head; `--no-mtp` turns it off.
@@ -99,8 +102,9 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   the next pass takes them when its row ids are the same, else reads its own. A read takes up to `maxParThreads()` (default 64) threads
   (`readPartsFor`): on the release table a cold batch of random rows reads 29% sooner at 64 threads than at 16 and no sooner past that
   (3,072 rows 17.2 to 12.3 ms, 49,152 rows 254 to 180 ms; `2877a95e`, the read pattern replayed on the layer-1 table, arms interleaved).
-  A batch of 4,096 rows or more (`WIDE_READ_ROWS`, a prefill chunk's) reads on 4 threads while the pages are cached and
-  widens to `readParts` at the first physical read (`readWide`): 172,203 cached prose rows took 167 ms and 0.67 CPU s on
+  At creation, `RowCache` writes one byte per OS page of its budgeted weight and scale buffers so cold fills avoid first-touch faults.
+  On Darwin, uncached batches of at least 4,096 distinct misses (`WIDE_READ_ROWS`) start at the configured reader cap.
+  Page-cached `pread` starts with up to 4 readers and widens to `readPartsFor` at the first physical read (`readWide`). 172,203 cached prose rows took 167 ms and 0.67 CPU s on
   4 threads against 605 ms and 17.8 CPU s on 64, while 4.66 GB cold took 5.54 s on 4 against 1.55 s on 64. The n-gram hash and the compressed-vocabulary map
   are the reference's (`engram.py`); the map ships embedded (`src/dsv41/fixtures/dsv41_engram_token_map.bin`) and a pack's own
   `engram_token_map.json` outranks it. `tests/dsv41/dump_dsv41_token_map.py --check` re-derives it from `tokenizer.json`.
@@ -179,6 +183,8 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
   last-token step ran 0.5 s and 0.7 s longer (595.6 against 700.9 tok/s; chunks 2 and 3 equal at 2508 and 1019 ms; not
   isolated, likely the new kernels' first compile); a cold prefill fill reads 6.9-8.8 GB/s against 7.5-9.3. Adaptive DSpark 61.0 against 62.5 with a
   different row mix (1.46 against 1.71 tokens a round), inside the boot-to-boot spread.
+- **HC partials** from `hcStageFast` and `hcStageFastEx` use 25 five-float records per row. `hcSplitZ` uses packed
+  loads for the four partials in every record because a row slice can start at any multiple of four bytes.
 - **Hyper-connection folds** (a narrow block whose attention does not fold; the [fold stack](#fused-kernels) moves the split onto the attention launch): the FFN stage (`sushi_hc_stage_z`) splits the attention's mixes itself, one simdgroup in each
   threadgroup, so the attention side has no `sushi_hc_split` dispatch (a layer less; on e4c87be5 serial `--no-mtp` 47.9
   tok/s at 4.7k against 47.8, the same 600 greedy tokens: a tie that removes 40 dispatches; one boot, GPU lock, QUIET,
@@ -344,6 +350,16 @@ auto context, the per-request prefill chunk ladder, and admission.
 <a id="ced"></a>
 ## CED prefill (the decoder runs the tail only)
 
+Resident Cooler can pack two to eight eligible cold text prompts of up to 2,048 tokens each into one forward
+per prefix or suffix. Each forward fits the smallest of the planned wide region, static chunk and 16,384-token
+ID buffer. With `--prefill-chunk-max 16384` and a plan that admits that width, eight 2,048-token spans fit together.
+The unpinned 8,192-token maximum fits four such spans or eight 1,024-token spans.
+
+Each request keeps its own Engram history, attention and loop rings, CED replay floor and DSpark targets.
+A single prompt keeps its solo path. Mixed narrow and wide spans run separately,
+as do narrow spans whose combined width would cross the eight-row projection boundary. A checkpoint taken before
+a packed suffix owns its ring data until write-through, including when the prefix ends on the checkpoint grid.
+
 DeepSeek-V4.1 is a causal encoder-decoder. Layers 0 to 19 encode every prompt row. The split layer (20, the last KV
 source) compresses every row. Layers 20 to 39 decode only the last `window` (128) rows of each prefill chunk, and
 their attention band is floored at the tail's start. This is the architecture as defined, not an approximation;
@@ -429,7 +445,7 @@ State-only chunks (a chunk another chunk follows runs no decoder tail):
   unsynced chunk.
 
 Prefill width:
-- **On Sushi Cooler (default, `static_bill`)**: `bills.fixStaticPrefillChunk` fixes one prefill chunk once at load (`ModelConfig.static_prefill_chunk`; `perRequestPrefillChunk` returns `false`, `dsv41_bill.prefillChunkLoadLine` prints `Prefill chunk: {d} tokens ...`) up to `bills_ledger.effectiveLedgerChunkMax` (`8192` via `ledgerWideChunkMax` whenever `--prefill-chunk-max` is unpinned, stepping down along `static_chunk_rungs` on smaller hosts; `static_chunk_max = 8192` in `src/dsv41/arch.zig`), sized so the measured D97 `ArenaHost` (with `.within_wide` tail-aliasing of streamed decoder layers via `aliasEngineForServing` / `makeArenaWithBorrowBudget`) and context terms fit beside the load. Runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer-unwiring is skipped whenever `m.plans != null` / `static_ledger != null`. Interior CED checkpoint capture stride defaults to `32,768` (`SUSHI_DSV41_CED_CP_STRIDE`, resolved per prefill in `dsv41_config.cedCheckpointStride`; prompts under `32,768` tokens keep their prompt-end checkpoint and interior `8,192`-row chunks skip decoder layers `20..39`).
+- **On Sushi Cooler (default, `static_bill`)**: `bills.fixStaticPrefillChunk` fixes one prefill chunk once at load (`ModelConfig.static_prefill_chunk`; `perRequestPrefillChunk` returns `false`, `dsv41_bill.prefillChunkLoadLine` prints `Prefill chunk: {d} tokens ...`) up to `bills_ledger.effectiveLedgerChunkMax` (`8192` via `ledgerWideChunkMax` whenever `--prefill-chunk-max` is unpinned, stepping down along `static_chunk_rungs` on smaller hosts; `static_chunk_max = 16384` in `src/dsv41/arch.zig`), sized so the measured D97 `ArenaHost` (with `.within_wide` tail-aliasing of streamed decoder layers via `aliasEngineForServing` / `makeArenaWithBorrowBudget`) and context terms fit beside the load. Runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer-unwiring is skipped whenever `m.plans != null` / `static_ledger != null`. Interior CED checkpoint capture stride defaults to `32,768` (`SUSHI_DSV41_CED_CP_STRIDE`, resolved per prefill in `dsv41_config.cedCheckpointStride`; prompts under `32,768` tokens keep their prompt-end checkpoint and interior `8,192`-row chunks skip decoder layers `20..39`).
 - **On legacy `--ds41-mlx-engine` (`ds41_cooler: false`, cut in 2.0)** (and historical pre-ledger runs): DeepSeek picks its chunk per request: 8192 (`dsv41_config.prefillWidthFor`, the start width by the GPU's name, the
   arch's `Facts.prefill_start_width_of`) while that request's bill fits, then 4096, 2048, 1024 and 512. Load line:
   `Prefill chunk: per request, up to 8192 at a short prompt (...); load-time fallback N`. On an STQ pack the lendable
@@ -795,14 +811,18 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
   rows on high-confidence slots), all slots verify in one joined trunk forward and one joined `finishVerifyJoined`
   main-row commit (disarming verify rollback on completion), guarded by per-model `dsv41_state.State.group_sched`
-  (`group_spec_policy.GroupSchedState`: `GroupCost` parameterized with `12.5 / 3.8 / 4.0` ms resident and
-  `35.0 / 14.0 / 5.0` ms streamed priors via `CostPolicy`, plus per-concurrency `gates[n]` with `observePlainBatch`,
+  (`group_spec_policy.GroupSchedState` uses base, row and draft priors of `24 / 2 / 4.5` ms resident and
+  `35 / 5 / 5` ms streamed, plus per-concurrency `gates[n]` with `observePlainBatch`,
   `.plain`-episode `reprice`, zero-token verify guard, and `resetGateOnBatchChange`). Cooperative fill-wait hosting runs via `dsv41_sched.allowsHostedNarrow` in the per-model narrow
   arena without releasing tail lease, `group_sched.batchAllowsLmHeadNax` opts into NAX LM head projections when eligible
   (NaN-safe for `temperature`/`top_p`/`min_p`, paired with `lm_head_nax` plan probes in `dsv41_plan`), and `group_sched.Runtime.evalGroupVerdicts`
   (exported via `dsv41_sched.evalGroupVerdicts`) evaluates all verifying
   slots' verdicts in one batched scope + single `mlx_eval` wait (`dsv41.joined_decode`, `dsv41.joined_shape`, and
   `ubench_experts.zig` in `src/dsv41/ubench.zig` cover the joined/expert microbenches).
+  - Resident loops scale base and row priors by layer visits divided by backbone layers. Resident row samples
+    are capped at 2.5 times the larger of the prior and current estimate. After 16 plain observations without a
+    dense verify fit, inflated row costs drift toward their priors by 8% per plain tick. Final width selection
+    includes a completed draft's elapsed time in both alternatives while keeping measured plain timings intact.
   - **On the plans a grouped tick is narrow executions on the arena** (`dsv41_plan.groupPlanned`: the plans measured
     the load's joined rows, and a block's verify rows fit a request's logits blocks): the batch draft
     (`runDraftBatch`), the joined forward with each request's rows in its own logits block (`runJoined`, as a plain
@@ -1285,6 +1305,9 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   loads, or `arch/sched.streamedRowsCap` on multi-request streamed Cooler loads with working-set headroom). Both
   resident and qualifying streamed Cooler loads must be width-exact (`Config.widthExactLayout`, `Model.widthExact`): the
   release's FP8/FP4 layout and tighter streamed caches serve one row.
+  Only the initial `cpre` seed is identical across rows. Later splits retain the joined tensor before releasing its
+  handles. When every request commits on Cooler without fixed pass storage, DSpark rejoins rows per target before
+  joining features. Route replay skips the window copy when each ring fits its own chunk plus `window - 1` prior rows.
   The warm runs one `.rows` forward at every width the load joins (`warmOwnRows`, 2 to `maxJoinedRows`): past 8 rows
   an exact, wide forward's pipelines carry its row count, and without DSpark's verify rounds no other warm runs one.
   An Engram layer with an STQ table gathers every request's ids at once and projects them in one launch

@@ -1513,6 +1513,9 @@ test "dsv41 hcStageFast: matches hcStage + hcSplitZ across L=1,6,10 (including r
     const h10 = try hostOf(&sc, fast_all.h);
     const z10 = try sc_mod.hostF32(fast_all.z);
     const p10 = try sc_mod.hostF32(fast_sp.comb);
+    // Row one starts 500 bytes into the buffer, so even local row zero needs a packed load.
+    const tail_sp = try hcSplitZ(&sc, try sc.slice(fast_all.z, 0, 1, 10), 4, 20, d.eps);
+    try expectBitEqual("hcSplitZ offset partials", try sc_mod.hostF32(tail_sp.comb), p10[16..]);
     for ([_]usize{ 1, 6 }) |L| {
         const sub = try hcStageFast(&sc, try sc.slice(d.x, 0, 0, L), try sc.slice(d.cpre, 0, 0, L), d.w, d.hw, d.eps);
         const sub_sp = try hcSplitZ(&sc, sub.z, 4, 20, d.eps);
@@ -3935,21 +3938,24 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
     }
 }
 
-test "dsv41 moe: joinedDecodeMoeRow gates 17..32 joined .rows cleanly without touching solo prefill" {
+test "dsv41 moe: joinedDecodeMoeRow gates 17..64 joined .rows cleanly without touching solo prefill" {
     const prefill_mode: @import("sushi_exl3").project_rows.Mode = .{};
     const rows_mode: @import("sushi_exl3").project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
-    // <= 16 and > 32 stay off joinedDecodeMoeRow.
+    // <= 16 and > JOINED_NARROW_ROWS (64) stay off joinedDecodeMoeRow.
     try testing.expect(!moe_mod.joinedDecodeMoeRow(1, 6, rows_mode));
     try testing.expect(!moe_mod.joinedDecodeMoeRow(16, 6, rows_mode));
-    try testing.expect(!moe_mod.joinedDecodeMoeRow(33, 6, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(65, 6, rows_mode));
     // Solo prefill (i8_row32 == false) never enters joinedDecodeMoeRow.
-    for ([_]usize{ 17, 20, 24, 32 }) |r| {
+    for ([_]usize{ 17, 20, 24, 32, 48, 64 }) |r| {
         try testing.expect(!moe_mod.joinedDecodeMoeRow(r, 6, prefill_mode));
         try testing.expect(moe_mod.joinedDecodeMoeRow(r, 6, rows_mode));
     }
-    // Slot ceiling guard (`DECODE_GROUP_MAX_SLOTS = 512`): 32 * 16 = 512 ok, 32 * 17 = 544 rejected.
+    // Slot ceiling guard (`DECODE_GROUP_MAX_SLOTS = 512`): 32 * 16 = 512 ok, 32 * 17 = 544 rejected;
+    // 64 * 8 = 512 ok, 64 * 9 = 576 rejected.
     try testing.expect(moe_mod.joinedDecodeMoeRow(32, 16, rows_mode));
     try testing.expect(!moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
+    try testing.expect(moe_mod.joinedDecodeMoeRow(64, 8, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(64, 9, rows_mode));
 }
 
 test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M5 and group=4 SIMD fallback off-NAX for rows=17,24,32" {
@@ -3966,7 +3972,7 @@ test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M
     try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(16, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}));
     try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(32, 6, 384, 5120, 2304, true, true, prefill_mode, m5_ultra, .{}));
 
-    for ([_]usize{ 17, 24, 32 }) |rows| {
+    for ([_]usize{ 17, 24, 32, 48, 64 }) |rows| {
         // M5 Ultra NAX with opts.expand != null -> sorted_nax_shared_expand.
         const nax_exp = moe_mod.joinedDecodeMoeDispatch(rows, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?;
         try testing.expect(nax_exp.dp.routed_nax_prefill);
@@ -4380,6 +4386,39 @@ test "dsv41 hcPre NAX: matches hcExpand + hcMix + hcNorm and is bit-exact width-
         const want_ops = try hostOf(&sc, try w_mod.hcExpandOps(&sc, d.x, d.y, d.prev.post, d.prev.comb));
         const got_exp = try hostOf(&sc, try w_mod.hcExpand(&sc, true, d.x, d.y, d.prev.post, d.prev.comb));
         try expectLe("hcExpand wide fp32 vs ops", maxRelDiff(got_exp, want_ops), 1e-2);
+    }
+}
+
+test "dsv41 hc pre fused NAX (up+mix epilogue port): one launch matches hcMix + hcNorm at hc_mult 4, dim 5120, and hcPreNax runs it" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    if (!kernels.hcPreAllNaxReady(20)) return error.SkipZigTest; // non-NAX OS declines; the two-kernel arm still serves
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const L_max: usize = 256;
+    const d = try hcData(&sc, L_max, .bfloat16);
+    try testing.expect(kernels.hcPreNaxFits(d.x, d.w, d.hw));
+
+    // The unfused reference: hcMix then hcNorm (the mix kernel + the split/rms kernel it replaces).
+    const ref_z = try hcMix(&sc, d.x, d.hw, d.eps);
+    const ref_n = try hcNorm(&sc, ref_z, d.x, d.cpre, d.w, 20, d.eps);
+
+    const fused = try kernels.hcPreAllNax(&sc, d.x, d.cpre, d.w, d.hw, 20, d.eps);
+    try expectLe("hcPreAllNax pre", maxRelDiff(try sc_mod.hostF32(fused.sp.pre), try sc_mod.hostF32(ref_n.sp.pre)), 1e-5);
+    try expectLe("hcPreAllNax post", maxRelDiff(try sc_mod.hostF32(fused.sp.post), try sc_mod.hostF32(ref_n.sp.post)), 1e-5);
+    try expectLe("hcPreAllNax comb", maxRelDiff(try sc_mod.hostF32(fused.sp.comb), try sc_mod.hostF32(ref_n.sp.comb)), 1e-5);
+    try expectLe("hcPreAllNax h", maxRelDiff(try hostOf(&sc, fused.h), try hostOf(&sc, ref_n.h)), 1e-2);
+
+    // hcPreNax takes the fused arm on this GPU and is bit-exact width-invariant (16-row tiles with tails).
+    const routed = try kernels.hcPreNax(&sc, d.x, d.cpre, d.w, d.hw, 20, d.eps);
+    try expectBitEqual("hcPreNax routed h", try hostOf(&sc, routed.h), try hostOf(&sc, fused.h));
+    try expectBitEqual("hcPreNax routed comb", try sc_mod.hostF32(routed.sp.comb), try sc_mod.hostF32(fused.sp.comb));
+    const fused_h = try hostOf(&sc, fused.h);
+    const fused_comb = try sc_mod.hostF32(fused.sp.comb);
+    for ([_]usize{ 17, 40, 64 }) |L| {
+        const sub = try kernels.hcPreAllNax(&sc, try sc.slice(d.x, 0, 0, L), try sc.slice(d.cpre, 0, 0, L), d.w, d.hw, 20, d.eps);
+        try expectBitEqual("hcPreAllNax h width", try hostOf(&sc, sub.h), fused_h[0 .. L * d.d]);
+        try expectBitEqual("hcPreAllNax comb width", try sc_mod.hostF32(sub.sp.comb), fused_comb[0 .. L * 16]);
     }
 }
 

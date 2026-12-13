@@ -177,9 +177,24 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   GEMV, f32 finish reduce (`moeSwigluFused`; top-k ≤ 32, named refusal above). On MiMo geometry the SwiGLU mid is
   prepared once per (row, expert) (`preparedMidOn`, disabled for Qwen; like `gpuWindowPrefillOn` it keys on geometry,
   never on the rate), and the pair input too, in its own dispatch (`pairPrepare`): five dispatches. A pair
-  threadgroup would otherwise re-derive its K span of x (64 times per slot). Rows ≤ `DECODE_ROWS_MAX` or verify rows take this
-  chain; wider takes `moePrefill`. The MTP head's MoE rows ride the decode chain and refuse wider
+  threadgroup would otherwise re-derive its K span of x (64 times per slot). The root entry points keep this
+  chain through `DECODE_ROWS_MAX` (16) and for verify outside the sorted NAX conditions below. Wider ordinary
+  inputs take `moePrefill`. The MTP head's MoE rows ride the decode chain and refuse wider
   (`Exl3MtpRowsExceedDecode`).
+- **Joined verify at 17–64 rows** uses the existing sorted NAX GEMMs on Cooler with `matrix_g17` and a healthy
+  GEMM probe. The standalone policy requires at least 96 slots, 128-aligned dimensions, 1–512 experts and
+  supported top-k. Both 2560×640 (512 experts, K=10) and 2048×512 (256 experts, K=8) qualify throughout.
+  Eligible uniform and ragged projections use INT8 NAX by default with `WIN = 64`. For `n = rows * topk`
+  slots, uniform GEMMs dispatch `min(n, ceil(n/WIN) + E)` windows across E experts. Ragged GEMMs dispatch
+  `min(n, C + E_g)` per group, where `C = ceil(n/WIN)` and `E_g` counts that group's experts.
+  The 512-slot grouping limit applies only to SIMD decode.
+  Uniform verify requires unclamped routing, aligned GPU windows and no folded shared tail. Wider shared
+  tails run separately. `SUSHI_EXL3_INT8_MOE=0` or unavailable INT8 support selects FP16 NAX when sorted
+  NAX is available. Ordinary uniform prefill retains FP16 even with INT8 MoE enabled. Both precisions
+  return the requested dtype (BF16 for BF16 inputs).
+  Legacy MLX, unavailable NAX, forced SIMD and `SUSHI_EXL3_ROUTED_NAX_OFF=1` keep verify on decode.
+  Wide verify tests require finite results and relative RMS error against SIMD below 5% for INT8 and
+  below 0.5% for FP16. The 16-row tests compare each row byte-for-byte with serial decode.
 - **The prepared pair input is stored in GEMV lane order** (`LANE_ORDER_SLOT`: each 16-row tile keeps rows 2q,
   2q+1, 2q+8, 2q+9 at 4q..4q+3), so a lane reads its four as one half4 (`laneQuadReads`). Same values in the same
   order: the pair planes kept the self-preparing kernel's bytes when proven. The same layout for the prepared middle measured no
@@ -225,9 +240,12 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **Verify rows share an expert's weight reads** (`pairGroupedSource`, `downGroupedSource`; prepared-mid geometry,
   2+ rows): among an expert's slots, each slot whose rank is a multiple of the bucket leads itself and the next
   bucket - 1, decodes each weight once and feeds every member in the single-slot order, so every row's bytes are its
-  one-row decode tick's. Served: buckets of 2, on MiMo and on DeepSeek's rate-grouped chain (`rate_groups.groupFor`;
-  the load logs `[exl3-decode] expert-grouped rows engaged group=2`). Built for 2, 4, 8 and 16 members for any slot count up to
-  512 (one ballot per 32 slots), on every codec, and byte-tested at the served 2 (MCG, MUL1, PAIR1, SPEC1): a bucket above 2 runs one output tile per
+  one-row decode tick's. MiMo and DeepSeek's short verify batches use buckets of 2. On class D with shared NAX,
+  pair-major top-6 banks with at least 384 experts and fewer than 128 slots use buckets of 4 at 9–16 rows.
+  These SNAX kernels keep two output tiles per threadgroup. Singletons retain the two-K-tile loop, pairs advance
+  one K tile at a time, and triples and quads also process the two output tiles in sequence before one reduction.
+  The general grouped kernels are built for 2, 4, 8 and 16 members for any slot count up to
+  512 (one ballot per 32 slots), on every codec, and byte-tested at the served 2 (MCG, MUL1, PAIR1, SPEC1): outside SNAX a bucket above 2 runs one output tile per
   threadgroup, a block of `m` members takes the smallest rung (1, 2, 3, 4, 6, 8, 12, 16) that holds it, and rungs
   above 8 decode a weight once and sweep the members over it. `sushi-ubench run shared.exl3_grouped_decode` times
   ungrouped, prepared, pairs and the member capacity sized to the rows in one process at 1-8 rows on Flash-Next and
@@ -293,7 +311,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   bytes per expert, which the Qwen and MiMo bills count. A layer without `.gN` names never builds one: every uniform
   pack is served as before. GLM's loader binds one bank per layer and does not serve groups
   (`Exl3RateGroupsUnsupported`, at preflight).
-- **Decode and verify rows are ONE pair GEMV and ONE fused-mid down** over the layer's rate classes. Each is the
+- **On the SIMD path, decode and verify rows are ONE pair GEMV and ONE fused-mid down** over the layer's rate classes. Each is the
   served body with N constant per `case`, the rate read per threadgroup from the table. The served finish reduce
   follows, folding the shared tail where a uniform layer does.
   - Every slot's planes were the served kernels' bytes at its own rate, and a layer whose groups share one rate the
@@ -306,7 +324,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 - **A pass per group lost at every group count**: a dispatch costs a fixed ~10 us in the chain however few of its
   threadgroups work, and it lost even with host-compacted slot lists (1.10x the one dispatch at 2 groups, 4.4x at 20).
 - **Prefill runs each GEMM once per group** over the group's bank view at local expert ids and its own segment of a
-  GPU-built window table (`C + E_g` windows from `g * C + base_g`, C = ceil(rows * topk / WIN)). A combine dispatch
+  GPU-built window table. Each segment reserves `C + E_g` entries starting at `g * C + base_g`, with
+  `n = rows * topk` and `C = ceil(n/WIN)`. Only `min(n, C + E_g)` windows dispatch. A combine dispatch
   (24 planes at most) joins the planes. N stays compile-time in the NAX body. Prepare, mid and the inverse-indexed
   finish run once over the concatenated scales. Bytes equalled the uniform prefill when the groups share one rate (proven, then cut). Up to
   512 experts (one window threadgroup). The folded DeepSeek chain (`moePrefillSharedFusedEarly`, up to 6 groups) skips the
@@ -322,8 +341,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   directly onto the existing precompiled sorted BF16 NAX prefill chain (`force_bf16 = true` for both routed and shared,
   keeping `< 0.5%` relative RMS parity and **0 new `sushi.metallib` functions**). Exactness and fused-tail guards keep
   SIMD decode whenever `routed_nax_off`, `shared_nax_off`, `keep != null`, `expand != null`, `limit < 0`
-  (`moeDecodePostSiluClamped`), `funnel_off`, `prepared_force`, or `group_force` is set; `root.moeRagged` stays on SIMD
-  decode (`routed_nax_off = true`) so `verify_rows` and separate-shared callers keep one-row exactness, `dsv41_stream.warmDecodeFallback` warms
+  (`moeDecodePostSiluClamped`), `funnel_off`, `prepared_force`, or `group_force` is set; `root.moeRagged` keeps
+  `routed_nax_off = true` through 16 rows for one-row exactness, `dsv41_stream.warmDecodeFallback` warms
   `rows = DECODE_ROWS_MAX` before Cooler seals, and Hy4-Flash joined ticks (`hy4_joined.zig`) opt in on unseeded
   non-greedy batches (`rows_lm_head_nax = true`) while exact/greedy joined ticks keep byte-identical SIMD decode.
   On M5 Ultra (`tile_major = true`, Cooler stream, `zipf_8agent`, post-`PAIR1` branch-free fix): BF16 NAX beats `group=2`

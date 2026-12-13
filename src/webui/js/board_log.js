@@ -1,10 +1,3 @@
-/* ============================================================================
-   Board Live Log Drawer Module (`src/webui/js/board_log.js`)
-   Live session viewer (`#boardLogDrawer`) with 24px PixelAvatar, Full Access/Read Only pill,
-   model chip, category filter chips (including `compaction` events), live
-   streaming cards (tool / thinking / assistant), direct steer composer, and
-   Stop / Terminate controls.
-   ============================================================================ */
 (() => {
   "use strict";
 
@@ -34,8 +27,6 @@
       String(entry.category || "").toLowerCase() === "compaction";
   }
 
-  // Split streaming markdown into a finalized prefix (complete top-level blocks
-  // separated by blank lines outside open code fences) and the active trailing block.
   function splitStableMarkdownPrefix(text) {
     if (!text || text.indexOf("\n\n") === -1) return { stable: "", tail: text || "" };
     let fenceChar = "";
@@ -379,13 +370,14 @@
       }
 
       if (safeCat === "board") {
-        const lead = summaryText || fullText;
-        if (lead) {
-          const sum = UI.el("div", { class: "board-log-summary board-md" });
-          ctx.renderBoardMarkdown(sum, lead, { mentions: true });
-          row.appendChild(sum);
+        const bodyText = fullText || summaryText;
+        let renderedBody = null;
+        if (bodyText) {
+          renderedBody = UI.el("div", { class: "board-log-summary board-md" });
+          ctx.renderBoardMarkdown(renderedBody, bodyText, { mentions: true });
+          row.appendChild(renderedBody);
         }
-        if (summaryText && fullText && fullText !== summaryText) {
+        if (summaryText && fullText && fullText !== summaryText && fullText !== bodyText) {
           const body = UI.el("div", { class: "board-log-detail-md board-md" });
           ctx.renderBoardMarkdown(body, fullText, { mentions: true });
           row.appendChild(UI.el("details", { class: "board-log-detail" },
@@ -461,7 +453,6 @@
         return false;
       }
 
-      // Batch all scroll layout reads BEFORE any DOM writes.
       const scrollBox = q("boardSessionBody");
       const bodyNearBottom = scrollBox ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 64 : false;
       let toolCard = container.querySelector(".live-tool");
@@ -564,7 +555,6 @@
         asstBody = null;
       }
 
-      // Batch all scrollTop writes AFTER all DOM mutations.
       if (thinkUpdated && thinkNearBottom && thinkBody) thinkBody.scrollTop = thinkBody.scrollHeight;
       if (asstUpdated && asstNearBottom && asstBody) asstBody.scrollTop = asstBody.scrollHeight;
       if (scrollBox && bodyNearBottom) scrollBox.scrollTop = scrollBox.scrollHeight;
@@ -667,7 +657,6 @@
       const since = reset ? 0 : logHead;
       const wid = logWorker.wid;
       const cat = logCategory;
-      // Backend /log accepts the 6 canonical server categories; compaction events live under lifecycle with kind="compaction".
       const apiCat = cat === "compaction" ? "lifecycle" : cat;
       const url = `/api/board/workers/${encodeURIComponent(wid)}/log?category=${encodeURIComponent(apiCat)}&since=${since}&limit=${LOG_LIMIT}`;
       let retryReset = false;
@@ -736,7 +725,6 @@
       } finally {
         if (logFetchingGen === gen) logFetchingGen = null;
         if (stopOn404) {
-          // Pruned worker: keep polling stopped.
         } else if (retryReset) {
           fetchWorkerLogs({ reset: true, gen, signal });
         } else {

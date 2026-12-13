@@ -243,65 +243,153 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
     return result;
 }
 
-// MLX affine qmv-fast reduction, with one 3-bit weight read serving two rows.
+// MLX affine qmv-fast reduction, with one 3-bit weight read serving RPT in {2, 4} rows.
 pub const MTP_COARSE_PAIRS_SOURCE =
     \\uint lane = thread_index_in_simdgroup;
     \\uint sg = simdgroup_index_in_threadgroup;
     \\auto tg = threadgroup_position_in_grid;
     \\int K = int(K_size), N = int(N_size);
-    \\uint row = tg.z * 2;
-    \\bool pair = row + 1 < uint(x_shape[0]);
+    \\uint nrows = uint(x_shape[0]);
     \\uint out_row = tg.y * 8 + sg * 4;
     \\const device uint8_t* w8 = (const device uint8_t*)w;
-    \\float2 result[4] = {float2(0), float2(0), float2(0), float2(0)};
-    \\for (int k = 0; k < K; k += 512) {
-    \\  float2 xt[16];
-    \\  float2 sum = float2(0);
-    \\  for (uint i = 0; i < 16; i += 8) {
-    \\    size_t at = size_t(row) * K + k + lane * 16 + i;
-    \\    const device T* a = x + at;
-    \\    sum.x += a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7];
-    \\    float b[8] = {0,0,0,0,0,0,0,0};
-    \\    if (pair) {
-    \\      const device T* v = a + K;
-    \\      sum.y += v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7];
-    \\      for (uint j = 0; j < 8; ++j) b[j] = float(v[j]);
+    \\const bool x_aligned = (ulong(x) & 7u) == 0u;
+    \\if (RPT == 2) {
+    \\  uint row = tg.z * 2;
+    \\  bool v1 = row + 1 < nrows;
+    \\  float2 result[4] = {float2(0), float2(0), float2(0), float2(0)};
+    \\  for (int k = 0; k < K; k += 512) {
+    \\    float2 xt[16];
+    \\    float2 sum = float2(0);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0; i < 16; i += 8) {
+    \\      size_t at = size_t(row) * size_t(K) + k + lane * 16 + i;
+    \\      const device T* p0 = x + at;
+    \\      const device T* p1 = p0 + (v1 ? size_t(K) : 0);
+    \\      const vec<T, 4> a0 = x_aligned ? *(const device vec<T, 4>*)(p0) : vec<T, 4>(p0[0], p0[1], p0[2], p0[3]);
+    \\      const vec<T, 4> a1 = x_aligned ? *(const device vec<T, 4>*)(p0 + 4) : vec<T, 4>(p0[4], p0[5], p0[6], p0[7]);
+    \\      const vec<T, 4> b0 = x_aligned ? *(const device vec<T, 4>*)(p1) : vec<T, 4>(p1[0], p1[1], p1[2], p1[3]);
+    \\      const vec<T, 4> b1 = x_aligned ? *(const device vec<T, 4>*)(p1 + 4) : vec<T, 4>(p1[4], p1[5], p1[6], p1[7]);
+    \\      sum.x += a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3];
+    \\      sum.y += b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3];
+    \\      xt[i]     = float2(float(a0[0]), float(b0[0]));
+    \\      xt[i + 1] = float2(float(a0[1]), float(b0[1])) / 8.0f;
+    \\      xt[i + 2] = float2(float(a0[2]), float(b0[2])) / 64.0f;
+    \\      xt[i + 3] = float2(float(a0[3]), float(b0[3])) / 2.0f;
+    \\      xt[i + 4] = float2(float(a1[0]), float(b1[0])) / 16.0f;
+    \\      xt[i + 5] = float2(float(a1[1]), float(b1[1])) / 128.0f;
+    \\      xt[i + 6] = float2(float(a1[2]), float(b1[2])) / 4.0f;
+    \\      xt[i + 7] = float2(float(a1[3]), float(b1[3])) / 32.0f;
     \\    }
-    \\    xt[i] = float2(float(a[0]), b[0]);
-    \\    xt[i+1] = float2(float(a[1]), b[1]) / 8.0f;
-    \\    xt[i+2] = float2(float(a[2]), b[2]) / 64.0f;
-    \\    xt[i+3] = float2(float(a[3]), b[3]) / 2.0f;
-    \\    xt[i+4] = float2(float(a[4]), b[4]) / 16.0f;
-    \\    xt[i+5] = float2(float(a[5]), b[5]) / 128.0f;
-    \\    xt[i+6] = float2(float(a[6]), b[6]) / 4.0f;
-    \\    xt[i+7] = float2(float(a[7]), b[7]) / 32.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint r = 0; r < 4; ++r) {
+    \\      const device uint16_t* w16p = (const device uint16_t*)(w8 + size_t(out_row + r) * size_t((K / 8) * 3) + (k / 8) * 3 + lane * 6);
+    \\      const uint w0 = w16p[0], w1 = w16p[1], w2 = w16p[2];
+    \\      const uint wb[6] = { w0 & 0xffu, w0 >> 8, w1 & 0xffu, w1 >> 8, w2 & 0xffu, w2 >> 8 };
+    \\      float scale = float(sc[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float bias = float(bi[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float2 accum = float2(0);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint i = 0; i < 2; ++i) {
+    \\        uint a = wb[3 * i], b = wb[3 * i + 1], c = wb[3 * i + 2];
+    \\        accum += float(a & 0x07u) * xt[8 * i];
+    \\        accum += float(a & 0x38u) * xt[8 * i + 1];
+    \\        accum += float(a & 0xc0u) * xt[8 * i + 2];
+    \\        accum += float(b & 0x01u) * (xt[8 * i + 2] * 256.0f);
+    \\        accum += float(b & 0x0eu) * xt[8 * i + 3];
+    \\        accum += float(b & 0x70u) * xt[8 * i + 4];
+    \\        accum += float(b & 0x80u) * xt[8 * i + 5];
+    \\        accum += float(c & 0x03u) * (xt[8 * i + 5] * 256.0f);
+    \\        accum += float(c & 0x1cu) * xt[8 * i + 6];
+    \\        accum += float(c & 0xe0u) * xt[8 * i + 7];
+    \\      }
+    \\      result[r] += scale * accum + sum * bias;
+    \\    }
     \\  }
+    \\  #pragma clang loop unroll(full)
     \\  for (uint r = 0; r < 4; ++r) {
-    \\    const device uint8_t* packed = w8 + size_t(out_row+r) * (K*3/8) + k*3/8 + lane*6;
-    \\    float scale = float(sc[size_t(out_row+r) * (K/64) + k/64 + lane/4]);
-    \\    float bias = float(bi[size_t(out_row+r) * (K/64) + k/64 + lane/4]);
-    \\    float2 accum = float2(0);
-    \\    for (uint i = 0; i < 2; ++i) {
-    \\      uint a = packed[3*i], b = packed[3*i+1], c = packed[3*i+2];
-    \\      accum += float(a & 0x07) * xt[8*i];
-    \\      accum += float(a & 0x38) * xt[8*i+1];
-    \\      accum += float(a & 0xc0) * xt[8*i+2];
-    \\      accum += float(b & 0x01) * (xt[8*i+2] * 256.0f);
-    \\      accum += float(b & 0x0e) * xt[8*i+3];
-    \\      accum += float(b & 0x70) * xt[8*i+4];
-    \\      accum += float(b & 0x80) * xt[8*i+5];
-    \\      accum += float(c & 0x03) * (xt[8*i+5] * 256.0f);
-    \\      accum += float(c & 0x1c) * xt[8*i+6];
-    \\      accum += float(c & 0xe0) * xt[8*i+7];
+    \\    float a = simd_sum(result[r].x);
+    \\    float b = simd_sum(result[r].y);
+    \\    if (lane == 0) {
+    \\      y[size_t(row) * size_t(N) + out_row + r] = T(a);
+    \\      if (v1) y[size_t(row + 1) * size_t(N) + out_row + r] = T(b);
     \\    }
-    \\    result[r] += scale * accum + sum * bias;
     \\  }
-    \\}
-    \\for (uint r = 0; r < 4; ++r) {
-    \\  float a = simd_sum(result[r].x), b = simd_sum(result[r].y);
-    \\  if (lane == 0) {
-    \\    y[size_t(row)*N + out_row+r] = T(a);
-    \\    if (pair) y[size_t(row+1)*N + out_row+r] = T(b);
+    \\} else {
+    \\  uint row = tg.z * 4;
+    \\  bool v1 = row + 1 < nrows;
+    \\  bool v2 = row + 2 < nrows;
+    \\  bool v3 = row + 3 < nrows;
+    \\  float4 result[4] = {float4(0), float4(0), float4(0), float4(0)};
+    \\  for (int k = 0; k < K; k += 512) {
+    \\    vec<T, 4> x_raw[4][4];
+    \\    float4 sum = float4(0);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0; i < 2; ++i) {
+    \\      size_t at = size_t(row) * size_t(K) + k + lane * 16 + i * 8;
+    \\      const device T* p0 = x + at;
+    \\      const device T* p1 = p0 + (v1 ? size_t(K) : 0);
+    \\      const device T* p2 = p0 + (v2 ? size_t(2) * size_t(K) : 0);
+    \\      const device T* p3 = p0 + (v3 ? size_t(3) * size_t(K) : 0);
+    \\      const vec<T, 4> a0 = x_aligned ? *(const device vec<T, 4>*)(p0) : vec<T, 4>(p0[0], p0[1], p0[2], p0[3]);
+    \\      const vec<T, 4> a1 = x_aligned ? *(const device vec<T, 4>*)(p0 + 4) : vec<T, 4>(p0[4], p0[5], p0[6], p0[7]);
+    \\      const vec<T, 4> b0 = x_aligned ? *(const device vec<T, 4>*)(p1) : vec<T, 4>(p1[0], p1[1], p1[2], p1[3]);
+    \\      const vec<T, 4> b1 = x_aligned ? *(const device vec<T, 4>*)(p1 + 4) : vec<T, 4>(p1[4], p1[5], p1[6], p1[7]);
+    \\      const vec<T, 4> c0 = x_aligned ? *(const device vec<T, 4>*)(p2) : vec<T, 4>(p2[0], p2[1], p2[2], p2[3]);
+    \\      const vec<T, 4> c1 = x_aligned ? *(const device vec<T, 4>*)(p2 + 4) : vec<T, 4>(p2[4], p2[5], p2[6], p2[7]);
+    \\      const vec<T, 4> d0 = x_aligned ? *(const device vec<T, 4>*)(p3) : vec<T, 4>(p3[0], p3[1], p3[2], p3[3]);
+    \\      const vec<T, 4> d1 = x_aligned ? *(const device vec<T, 4>*)(p3 + 4) : vec<T, 4>(p3[4], p3[5], p3[6], p3[7]);
+    \\      sum.x += a0[0] + a0[1] + a0[2] + a0[3] + a1[0] + a1[1] + a1[2] + a1[3];
+    \\      sum.y += b0[0] + b0[1] + b0[2] + b0[3] + b1[0] + b1[1] + b1[2] + b1[3];
+    \\      sum.z += c0[0] + c0[1] + c0[2] + c0[3] + c1[0] + c1[1] + c1[2] + c1[3];
+    \\      sum.w += d0[0] + d0[1] + d0[2] + d0[3] + d1[0] + d1[1] + d1[2] + d1[3];
+    \\      x_raw[0][2 * i] = a0; x_raw[0][2 * i + 1] = a1;
+    \\      x_raw[1][2 * i] = b0; x_raw[1][2 * i + 1] = b1;
+    \\      x_raw[2][2 * i] = c0; x_raw[2][2 * i + 1] = c1;
+    \\      x_raw[3][2 * i] = d0; x_raw[3][2 * i + 1] = d1;
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint r = 0; r < 4; ++r) {
+    \\      const device uint16_t* w16p = (const device uint16_t*)(w8 + size_t(out_row + r) * size_t((K / 8) * 3) + (k / 8) * 3 + lane * 6);
+    \\      const uint w0 = w16p[0], w1 = w16p[1], w2 = w16p[2];
+    \\      const uint wb[6] = { w0 & 0xffu, w0 >> 8, w1 & 0xffu, w1 >> 8, w2 & 0xffu, w2 >> 8 };
+    \\      float scale = float(sc[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float bias = float(bi[size_t(out_row + r) * size_t(K / 64) + k / 64 + lane / 4]);
+    \\      float4 accum = float4(0);
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint i = 0; i < 2; ++i) {
+    \\        const uint a = wb[3 * i], b = wb[3 * i + 1], c = wb[3 * i + 2];
+    \\        const vec<T, 4> a0 = x_raw[0][2 * i], a1 = x_raw[0][2 * i + 1];
+    \\        const vec<T, 4> b0 = x_raw[1][2 * i], b1 = x_raw[1][2 * i + 1];
+    \\        const vec<T, 4> c0 = x_raw[2][2 * i], c1 = x_raw[2][2 * i + 1];
+    \\        const vec<T, 4> d0 = x_raw[3][2 * i], d1 = x_raw[3][2 * i + 1];
+    \\        const float4 t2 = float4(float(a0[2]), float(b0[2]), float(c0[2]), float(d0[2])) / 64.0f;
+    \\        const float4 t5 = float4(float(a1[1]), float(b1[1]), float(c1[1]), float(d1[1])) / 128.0f;
+    \\        accum += float(a & 0x07u) * float4(float(a0[0]), float(b0[0]), float(c0[0]), float(d0[0]));
+    \\        accum += float(a & 0x38u) * (float4(float(a0[1]), float(b0[1]), float(c0[1]), float(d0[1])) / 8.0f);
+    \\        accum += float(a & 0xc0u) * t2;
+    \\        accum += float(b & 0x01u) * (t2 * 256.0f);
+    \\        accum += float(b & 0x0eu) * (float4(float(a0[3]), float(b0[3]), float(c0[3]), float(d0[3])) / 2.0f);
+    \\        accum += float(b & 0x70u) * (float4(float(a1[0]), float(b1[0]), float(c1[0]), float(d1[0])) / 16.0f);
+    \\        accum += float(b & 0x80u) * t5;
+    \\        accum += float(c & 0x03u) * (t5 * 256.0f);
+    \\        accum += float(c & 0x1cu) * (float4(float(a1[2]), float(b1[2]), float(c1[2]), float(d1[2])) / 4.0f);
+    \\        accum += float(c & 0xe0u) * (float4(float(a1[3]), float(b1[3]), float(c1[3]), float(d1[3])) / 32.0f);
+    \\      }
+    \\      result[r] += scale * accum + sum * bias;
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint r = 0; r < 4; ++r) {
+    \\    float a = simd_sum(result[r].x);
+    \\    float b = simd_sum(result[r].y);
+    \\    float c = simd_sum(result[r].z);
+    \\    float d = simd_sum(result[r].w);
+    \\    if (lane == 0) {
+    \\      y[size_t(row) * size_t(N) + out_row + r] = T(a);
+    \\      if (v1) y[size_t(row + 1) * size_t(N) + out_row + r] = T(b);
+    \\      if (v2) y[size_t(row + 2) * size_t(N) + out_row + r] = T(c);
+    \\      if (v3) y[size_t(row + 3) * size_t(N) + out_row + r] = T(d);
+    \\    }
     \\  }
     \\}
 ;
@@ -334,10 +422,12 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
         if (mtp_coarse_pairs_cfgs.get(xs[0])) |hit| break :blk hit[0];
         const value = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(value);
+        const rpt: c_int = if (xs[0] <= 2) 2 else 4;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ xs[0], 1, 248320 }, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, 248320 / 4, @divTrunc(xs[0] + 1, 2)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, 248320 / 4, @divTrunc(xs[0] + rpt - 1, rpt)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(value, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(value, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, "RPT", rpt));
         mtp_coarse_pairs_cfgs.put(xs[0], .{value});
         break :blk value;
     };
@@ -469,7 +559,7 @@ pub fn verifySharedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int, comptime kind: VerifyProjectionKind) !?mlx.mlx_array {
     const on_engine = mlx.engine.isStream(s);
-    const max_slots: usize = if (on_engine) 32 else 16;
+    const max_slots: usize = if (on_engine) 64 else 16;
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > max_slots) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
@@ -499,7 +589,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
             mixedNaxShapeEnabled(8, 64, n) and width >= naxMinMForBits(8) and @mod(k, 256) == 0) return null;
         total += width;
     }
-    const max_total: c_int = if (on_engine) 32 else if (wide) 16 else 24;
+    const max_total: c_int = if (on_engine) 64 else if (wide) 16 else 24;
     if (total != xs[1] or total > max_total) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
     trunk.mtp_verify_kernel_calls[0] +%= 1;
@@ -508,7 +598,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 /// One row per slot's decode tick, any affine8 group size: each row is computed as the single-row qmv computes it.
 pub fn decodeRowsProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
-    const max_slots: usize = if (mlx.engine.isStream(s)) 32 else 16;
+    const max_slots: usize = if (mlx.engine.isStream(s)) 64 else 16;
     if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > max_slots) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     const xs = mlx.getShape(x);
@@ -608,7 +698,7 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
         const shape = mlx.getShape(x);
         if (shape.len >= 2 and shape[shape.len - 1] > 0) {
             const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(shape[shape.len - 1]));
-            if (rows >= 2 and rows <= 32)
+            if (rows >= 2 and rows <= (if (mlx.engine.isStream(s)) @as(usize, 64) else @as(usize, 32)))
                 return (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse error.Affine8SerialProjectionUnsupported;
         }
     }
@@ -1514,6 +1604,320 @@ test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
             try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
             try testing.expect((try mtpCoarsePairs(s, x32, coarse.w, coarse.s, coarse.b, 3, 64)) == null);
         }
+    }
+}
+
+test "mtpCoarsePairs 2/4-row tiles, partial tails, and unaligned views match stock M=1 qmv bit-for-bit on MLX and Cooler" {
+    try mlx.requireGpu();
+    if (!verifySharedHardware()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xC0A4_4444);
+    const rnd = prng.random();
+    var kw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kw);
+    try mlx.check(mlx.mlx_random_key(&kw, 0xC0A45E1));
+    var ks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ks);
+    try mlx.check(mlx.mlx_random_key(&ks, 0xC0A45E2));
+    var kb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kb);
+    try mlx.check(mlx.mlx_random_key(&kb, 0xC0A45E3));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_random_bits(&w, &[_]c_int{ 248320, 240 }, 2, 4, kw, s));
+    var sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc);
+    const lo = mlx.mlx_array_new_float(-0.05);
+    defer _ = mlx.mlx_array_free(lo);
+    const hi = mlx.mlx_array_new_float(0.05);
+    defer _ = mlx.mlx_array_free(hi);
+    try mlx.check(mlx.mlx_random_uniform(&sc, lo, hi, &[_]c_int{ 248320, 40 }, 2, .bfloat16, ks, s));
+    var bi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi);
+    try mlx.check(mlx.mlx_random_uniform(&bi, lo, hi, &[_]c_int{ 248320, 40 }, 2, .bfloat16, kb, s));
+    try mlx.check(mlx.mlx_array_eval(w));
+    try mlx.check(mlx.mlx_array_eval(sc));
+    try mlx.check(mlx.mlx_array_eval(bi));
+
+    for ([_]c_int{ 2, 3, 4, 5, 7, 8, 9, 13, 16 }) |rows| {
+        const x = try attn256RandBf16(rnd, &.{ rows, 1, 2560 }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const reference = (try msvQmvRows(s, x, w, sc, bi, 3, 64)) orelse return error.HeadRowsDeclined;
+        defer _ = mlx.mlx_array_free(reference);
+        const actual = (try mtpCoarsePairs(s, x, w, sc, bi, 3, 64)) orelse return error.CoarsePairsDeclined;
+        defer _ = mlx.mlx_array_free(actual);
+        try testing.expect(try qsaArraysAllEqual(reference, actual, s));
+        // Anchor directly to stock M=1 mlx_quantized_matmul on row 0 and last row.
+        for ([_]c_int{ 0, rows - 1 }) |ri| {
+            var xr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xr);
+            try mlx.check(mlx.mlx_slice(&xr, x, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var want = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want);
+            try mlx.check(mlx.mlx_quantized_matmul(&want, xr, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+            var got_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_r);
+            try mlx.check(mlx.mlx_slice(&got_r, actual, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 248320 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try testing.expect(try qsaArraysAllEqual(want, got_r, s));
+        }
+    }
+
+    // Non-zero unaligned view offsets (1, 2, 3 bf16 elements = 2, 4, 6 bytes) anchored to stock M=1 qmv on MLX and Cooler.
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_eng);
+    const es = mlx.engine.stream();
+    const ew = blk: {
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        break :blk try mlx.newData(mlx.mlx_array_data_uint32(w), mlx.getShape(w), .uint32);
+    };
+    defer _ = mlx.mlx_array_free(ew);
+    const esc = blk: {
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        break :blk try mlx.newData(mlx.mlx_array_data_bfloat16(sc), mlx.getShape(sc), .bfloat16);
+    };
+    defer _ = mlx.mlx_array_free(esc);
+    const ebi = blk: {
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        break :blk try mlx.newData(mlx.mlx_array_data_bfloat16(bi), mlx.getShape(bi), .bfloat16);
+    };
+    defer _ = mlx.mlx_array_free(ebi);
+
+    for ([_]c_int{ 2, 4 }) |rows| {
+        const flat = try attn256RandBf16(rnd, &.{ rows * 2560 + 8 }, s);
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_array_eval(flat));
+        for ([_]c_int{ 1, 2, 3 }) |off| {
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            try mlx.check(mlx.mlx_slice(&sliced, flat, &[_]c_int{off}, 1, &[_]c_int{off + rows * 2560}, 1, &[_]c_int{1}, 1, s));
+            var xv = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xv);
+            try mlx.check(mlx.mlx_reshape(&xv, sliced, &[_]c_int{ rows, 1, 2560 }, 3, s));
+            const actual = (try mtpCoarsePairs(s, xv, w, sc, bi, 3, 64)) orelse return error.CoarsePairsDeclined;
+            defer _ = mlx.mlx_array_free(actual);
+            try mlx.check(mlx.mlx_array_eval(actual));
+            for ([_]c_int{ 0, rows - 1 }) |ri| {
+                var xr = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xr);
+                try mlx.check(mlx.mlx_slice(&xr, xv, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 2560 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                var want = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(want);
+                try mlx.check(mlx.mlx_quantized_matmul(&want, xr, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+                var got_r = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(got_r);
+                try mlx.check(mlx.mlx_slice(&got_r, actual, &[_]c_int{ ri, 0, 0 }, 3, &[_]c_int{ ri + 1, 1, 248320 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                try testing.expect(try qsaArraysAllEqual(want, got_r, s));
+            }
+
+            const host = mlx.engine.enter(es);
+            defer host.end();
+            const eflat = try mlx.newData(mlx.mlx_array_data_bfloat16(flat), mlx.getShape(flat), .bfloat16);
+            defer _ = mlx.mlx_array_free(eflat);
+            var esliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(esliced);
+            try mlx.check(mlx.mlx_slice(&esliced, eflat, &[_]c_int{off}, 1, &[_]c_int{off + rows * 2560}, 1, &[_]c_int{1}, 1, es));
+            var exv = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(exv);
+            try mlx.check(mlx.mlx_reshape(&exv, esliced, &[_]c_int{ rows, 1, 2560 }, 3, es));
+            const actual_e = (try mtpCoarsePairs(es, exv, ew, esc, ebi, 3, 64)) orelse return error.CoarsePairsDeclined;
+            defer _ = mlx.mlx_array_free(actual_e);
+            try mlx.check(mlx.mlx_array_eval(actual_e));
+            const n_out: usize = @intCast(rows * 248320);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(actual).?[0..n_out], mlx.mlx_array_data_bfloat16(actual_e).?[0..n_out]);
+        }
+    }
+
+    // Cooler stream check on RPT=2 (rows=2), partial tails (rows=3, 5), and full 4-row tile (rows=4).
+    for ([_]c_int{ 2, 3, 4, 5 }) |rows| {
+        const x = try attn256RandBf16(rnd, &.{ rows, 1, 2560 }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const reference = (try msvQmvRows(s, x, w, sc, bi, 3, 64)) orelse return error.HeadRowsDeclined;
+        defer _ = mlx.mlx_array_free(reference);
+        try mlx.check(mlx.mlx_array_eval(reference));
+        const host = mlx.engine.enter(es);
+        defer host.end();
+        const ex = try mlx.newData(mlx.mlx_array_data_bfloat16(x), mlx.getShape(x), .bfloat16);
+        defer _ = mlx.mlx_array_free(ex);
+        const actual_e = (try mtpCoarsePairs(es, ex, ew, esc, ebi, 3, 64)) orelse return error.CoarsePairsDeclined;
+        defer _ = mlx.mlx_array_free(actual_e);
+        try mlx.check(mlx.mlx_array_eval(actual_e));
+        const ref_ptr = mlx.mlx_array_data_bfloat16(reference) orelse return error.NullReferenceOutput;
+        const act_ptr = mlx.mlx_array_data_bfloat16(actual_e) orelse return error.NullCoolerOutput;
+        const n_out: usize = @intCast(rows * 248320);
+        try testing.expectEqualSlices(u16, ref_ptr[0..n_out], act_ptr[0..n_out]);
+    }
+}
+
+test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 rows" {
+    try mlx.requireGpu();
+    const mtp_qmv = @import("mtp_qmv.zig");
+    const mtp_dense_rows = @import("mtp_dense_rows.zig");
+
+    const k: c_int = 512;
+    const n: c_int = 48;
+    var prng = std.Random.DefaultPrng.init(0x64dec0de);
+    const rng = prng.random();
+    var packed_w: [n * k / 4]u32 = undefined;
+    for (&packed_w) |*v| v.* = rng.int(u32);
+    const scales: [n * k / 64]u16 = @splat(0x3b80); // 1/256
+    const biases: [n * k / 64]u16 = @splat(0xbf00); // -0.5
+    var data: [65 * k]u16 = undefined;
+    for (&data) |*v| v.* = @truncate(@as(u32, @bitCast(rng.float(f32) - 0.5)) >> 16);
+
+    // 1. Legacy MLX stream keeps its 32-row ceiling: 33/48/64 must not engage mtp_qmv or mtp_dense_rows.
+    {
+        const ms = mlx.gpuStream();
+        const mw = mlx.mlx_array_new_data(&packed_w, &.{ n, k / 4 }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(mw);
+        const msc = mlx.mlx_array_new_data(&scales, &.{ n, k / 64 }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(msc);
+        const mbi = mlx.mlx_array_new_data(&biases, &.{ n, k / 64 }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(mbi);
+        const mraw = mlx.mlx_array_new_data(&data, &.{ n, k }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(mraw);
+        const mdense = try transposeBf16Weight(mraw, ms);
+        defer _ = mlx.mlx_array_free(mdense);
+        for ([_]usize{ 33, 48, 64 }) |rows| {
+            const mx = mlx.mlx_array_new_data(&data, &.{ 1, @intCast(rows), k }, 3, .bfloat16);
+            defer _ = mlx.mlx_array_free(mx);
+            const qmv_before = mtp_qmv.rows_arm_calls[0];
+            const y8 = try qmatmulBits(mx, mw, msc, mbi, 8, 64, .affine, ms);
+            defer _ = mlx.mlx_array_free(y8);
+            try testing.expectEqual(qmv_before, mtp_qmv.rows_arm_calls[0]);
+            const dr_before = mtp_dense_rows.calls[0];
+            const y0 = try qmatmulBits(mx, mdense, .{}, .{}, 0, 64, .affine, ms);
+            defer _ = mlx.mlx_array_free(y0);
+            try testing.expectEqual(dr_before, mtp_dense_rows.calls[0]);
+        }
+        // MLX decodeRowsProjection keeps its 16-slot ceiling.
+        const w17: [17]c_int = @splat(1);
+        const mx17 = mlx.mlx_array_new_data(&data, &.{ 1, 17, k }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(mx17);
+        try testing.expect((try decodeRowsProjection(ms, mx17, mw, msc, mbi, &w17)) == null);
+    }
+
+    // 2. Cooler stream widens qmatmulBits, decodeRowsProjection, and verifyJoinedProjection to 64 rows.
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const w = try mlx.newData(&packed_w, &.{ n, k / 4 }, .uint32);
+    defer _ = mlx.mlx_array_free(w);
+    const sc = try mlx.newData(&scales, &.{ n, k / 64 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(sc);
+    const bi = try mlx.newData(&biases, &.{ n, k / 64 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(bi);
+    const raw = try mlx.newData(&data, &.{ n, k }, .bfloat16);
+    defer _ = mlx.mlx_array_free(raw);
+    const dense = try transposeBf16Weight(raw, s);
+    defer _ = mlx.mlx_array_free(dense);
+
+    for ([_]usize{ 33, 48, 64 }) |rows| {
+        const x = try mlx.newData(&data, &.{ 1, 1, @intCast(rows), k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        for ([_]u32{ 8, 0 }) |bits| {
+            const weight = if (bits == 8) w else dense;
+            const scale = if (bits == 8) sc else mlx.mlx_array{};
+            const bias = if (bits == 8) bi else mlx.mlx_array{};
+            const qmv_before = mtp_qmv.rows_arm_calls[0];
+            const dr_before = mtp_dense_rows.calls[0];
+            const together = try qmatmulBits(x, weight, scale, bias, bits, 64, .affine, s);
+            defer _ = mlx.mlx_array_free(together);
+            if (bits == 8) {
+                try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_before);
+            } else {
+                try testing.expect(mtp_dense_rows.calls[0] > dr_before);
+            }
+            const serial = try serialRows(s, x, weight, scale, bias, bits, 64, rows);
+            defer _ = mlx.mlx_array_free(serial);
+            try qkvExpectBitsEqual(s, serial, together);
+        }
+
+        // decodeRowsProjection on Cooler engages at 33, 48, 64 slots bit-exact to serial.
+        var widths: [64]c_int = @splat(1);
+        const x3 = try mlx.newData(&data, &.{ 1, @intCast(rows), k }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x3);
+        const qmv_before = mtp_qmv.rows_arm_calls[0];
+        const decoded = (try decodeRowsProjection(s, x3, w, sc, bi, widths[0..rows])) orelse return error.DecodeRowsDeclined;
+        defer _ = mlx.mlx_array_free(decoded);
+        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_before);
+        const serial3_4d = try serialRows(s, x, w, sc, bi, 8, 64, rows);
+        defer _ = mlx.mlx_array_free(serial3_4d);
+        var serial3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(serial3);
+        try mlx.check(mlx.mlx_reshape(&serial3, serial3_4d, &.{ 1, @intCast(rows), n }, 3, s));
+        try qkvExpectBitsEqual(s, serial3, decoded);
+    }
+
+    // 65 rows declines decodeRowsProjection on Cooler.
+    const w65: [65]c_int = @splat(1);
+    const x65 = try mlx.newData(&data, &.{ 1, 65, k }, .bfloat16);
+    defer _ = mlx.mlx_array_free(x65);
+    try testing.expect((try decodeRowsProjection(s, x65, w, sc, bi, &w65)) == null);
+
+    // verifyJoinedProjection (.gdn: K=2560, N=48) on Cooler accepts 48 and 64 total rows and declines 65.
+    const prev_group_rows = group_rows;
+    group_rows = 16;
+    defer group_rows = prev_group_rows;
+    if (verifySharedHardware() and !mixedPlainEnabled(8, 64, 48)) {
+        const gk: c_int = 2560;
+        const gn: c_int = 48;
+        const alloc = testing.allocator;
+        const gwh = try alloc.alloc(u32, @intCast(gn * @divExact(gk, 4)));
+        defer alloc.free(gwh);
+        for (gwh) |*v| v.* = rng.int(u32);
+        const gsh = try alloc.alloc(u16, @intCast(gn * @divExact(gk, 64)));
+        defer alloc.free(gsh);
+        @memset(gsh, 0x3b80);
+        const gbh = try alloc.alloc(u16, @intCast(gn * @divExact(gk, 64)));
+        defer alloc.free(gbh);
+        @memset(gbh, 0xbf00);
+        const gxh = try alloc.alloc(u16, @intCast(65 * gk));
+        defer alloc.free(gxh);
+        for (gxh) |*v| v.* = @truncate(@as(u32, @bitCast(rng.float(f32) - 0.5)) >> 16);
+
+        const gw = try mlx.newData(gwh.ptr, &.{ gn, @divExact(gk, 4) }, .uint32);
+        defer _ = mlx.mlx_array_free(gw);
+        const gsc = try mlx.newData(gsh.ptr, &.{ gn, @divExact(gk, 64) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(gsc);
+        const gbi = try mlx.newData(gbh.ptr, &.{ gn, @divExact(gk, 64) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(gbi);
+
+        const cases = [_]struct { slots: usize, width: c_int }{
+            .{ .slots = 12, .width = 4 }, // 48 rows
+            .{ .slots = 16, .width = 4 }, // 64 rows
+        };
+        for (cases) |c| {
+            var wts: [16]c_int = @splat(c.width);
+            const total: usize = c.slots * @as(usize, @intCast(c.width));
+            const gx = try mlx.newData(gxh.ptr, &.{ 1, @intCast(total), gk }, .bfloat16);
+            defer _ = mlx.mlx_array_free(gx);
+            const calls_before = trunk.mtp_verify_kernel_calls[0];
+            const joined = (try verifyJoinedProjection(s, gx, gw, gsc, gbi, wts[0..c.slots], .gdn)) orelse return error.VerifyJoinedDeclined;
+            defer _ = mlx.mlx_array_free(joined);
+            try testing.expect(trunk.mtp_verify_kernel_calls[0] > calls_before);
+            const gx4 = try mlx.newData(gxh.ptr, &.{ 1, 1, @intCast(total), gk }, .bfloat16);
+            defer _ = mlx.mlx_array_free(gx4);
+            const serial_g4 = try serialRows(s, gx4, gw, gsc, gbi, 8, 64, total);
+            defer _ = mlx.mlx_array_free(serial_g4);
+            var serial_g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(serial_g);
+            try mlx.check(mlx.mlx_reshape(&serial_g, serial_g4, &.{ 1, @intCast(total), gn }, 3, s));
+            try qkvExpectBitsEqual(s, serial_g, joined);
+        }
+        // 65 total rows (15*4 + 5) declines on Cooler.
+        var wts65: [16]c_int = @splat(4);
+        wts65[15] = 5;
+        const gx65 = try mlx.newData(gxh.ptr, &.{ 1, 65, gk }, .bfloat16);
+        defer _ = mlx.mlx_array_free(gx65);
+        try testing.expect((try verifyJoinedProjection(s, gx65, gw, gsc, gbi, &wts65, .gdn)) == null);
     }
 }
 

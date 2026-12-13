@@ -40,6 +40,11 @@ const TapId = w_mod.TapId;
 const NARROW_ROWS = w_mod.NARROW_ROWS;
 const JOINED_NARROW_ROWS = w_mod.JOINED_NARROW_ROWS;
 
+/// Keep common attention metadata local while accepting larger spans and batches.
+fn scratch(comptime T: type, allocator: std.mem.Allocator, local: []T, n: usize) ![]T {
+    return if (n <= local.len) local[0..n] else allocator.alloc(T, n);
+}
+
 /// Index keys scored per matmul: `[rows, index_heads, tile]` in f32.
 const INDEX_TILE: usize = 4096;
 /// Keys one pass of a wide span's streamed top-k scores (`indexStream`).
@@ -536,7 +541,7 @@ fn indexStreamWindowed(
 /// `keys_end`: the position the scanned keys end at, `p0 + Ls` but for a row shard, which scores its span's keys.
 fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usize, keys_end: usize, cand: *A, sh: *Shared, pre: ?PreIdx) !A {
     const c = ctx.cfg;
-    const Ls = dim(x, 0);
+    const Ls = dim(if (pre) |p| p.q else x, 0);
     const r: usize = ctx.ratio(li);
     const nb = keys_end / r;
     const ih = c.index_heads;
@@ -550,7 +555,6 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
     };
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
     const wts = if (pre) |p| p.wts else try indexWeights(sc, ctx.fusedOn(sc), &iw.weights_proj, x);
-    const ninf = try sc.f(-std.math.inf(f32));
 
     // Opt-in sliding/capped KV window for extra loop passes (q >= 1): scan only the contiguous tail
     // `[key_lo, nb)` covering each query's last `sh.loop_window` tokens, slashing indexer scan bandwidth
@@ -563,8 +567,9 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
         const tail_kk: usize = @min(c.index_topk, tail_nb);
         const lens_eff = try sh.lens(sc, p0_eff, Ls, r);
         const row_lo_local: A = if (Ls > 1) blk: {
-            const lo_h = try sc.a.alloc(i32, Ls);
-            defer sc.a.free(lo_h);
+            var lo_h_local: [mla_joined.max_joined_rows]i32 = undefined;
+            const lo_h = try scratch(i32, sc.a, &lo_h_local, Ls);
+            defer if (lo_h.len > lo_h_local.len) sc.a.free(lo_h);
             for (lo_h, 0..) |*v, i| v.* = @intCast(((p0 + i + 1) -| win_tok) / r - key_lo);
             break :blk try sc.ints(lo_h, &.{ ci(Ls), 1 });
         } else none;
@@ -590,7 +595,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 try indexScores(sc, ctx.fused, q, try rows.rowsIn(sc, key_lo, nb), wts, wscale, p0_eff, r);
             if (row_lo_local.ctx != null) {
                 const cols = try sc.reshape(try sc.arange(0, tail_nb), &.{ 1, ci(tail_nb) });
-                scores = try sc.where(try sc.ge(cols, row_lo_local), scores, ninf);
+                scores = try sc.where(try sc.ge(cols, row_lo_local), scores, try sc.f(-std.math.inf(f32)));
             }
             const ssh = mlx.getShape(scores);
             if (ctx.fusedOn(sc) and ssh.len == 2 and kernels.topkSplits(@intCast(ssh[0]), @intCast(ssh[1]), tail_kk) == 1) {
@@ -675,17 +680,18 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 cand.* = none;
             }
             if (picks.ctx != null) {
-                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots and pf.cand_i32[sh.slot] != null) blk: {
+                cand.* = if (ctx.activePassFixed()) |pf| if (Ls <= store_mod.slot_row_cap and sh.cand.len == 1 and sh.slot < store_mod.max_joined_slots) blk: {
                     const dt = mlx.mlx_array_dtype(picks);
                     const cap = if (dt == .int32) pf.cand_i32_cap else pf.cand_bool_cap;
                     const buf = if (dt == .int32) &pf.cand_i32[sh.slot] else &pf.cand_bool[sh.slot];
+                    if (buf.* == null) break :blk sc.out(picks);
                     break :blk try store_mod.storeFixed(buf, picks, cap, sc.s);
                 } else sc.out(picks) else sc.out(picks);
             }
         } else if (masked) {
             var o = mlx.mlx_array_new();
             const rep = try sc.res(mlx.mlx_repeat_axis(&o, cand.*, ci(bs), -1, sc.s), &o);
-            scores = try sc.where(try sc.slice(rep, -1, 0, nb), scores, ninf);
+            scores = try sc.where(try sc.slice(rep, -1, 0, nb), scores, try sc.f(-std.math.inf(f32)));
         }
         const ssh = mlx.getShape(scores);
         if (ctx.fusedOn(sc) and ssh.len == 2 and kernels.topkSplits(@intCast(ssh[0]), @intCast(ssh[1]), kk) == 1)
@@ -789,7 +795,9 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return .{};
     const clen = (p0 + b) / r;
     if (ly.idx != null and clen > 0 and !sp_picked) {
-        const sp = try indexer(sc, ctx, st, li, try sc.slice(h, 0, a, b), try sc.slice(qr, 0, a, b), p0 + a, p0 + b, &sh.cand[si], sh, pre_idx);
+        const x_span = if (pre_idx != null) none else if (a == 0 and b == dim(h, 0)) h else try sc.slice(h, 0, a, b);
+        const qr_span = if (pre_idx != null) none else if (a == 0 and b == dim(qr, 0)) qr else try sc.slice(qr, 0, a, b);
+        const sp = try indexer(sc, ctx, st, li, x_span, qr_span, p0 + a, p0 + b, &sh.cand[si], sh, pre_idx);
         try setTopk(sc, ctx, sh, si, sp, ly.ratio, b - a);
     } else if (sh.loop_window > 0 and !(si < sh.topk_windowed.len and sh.topk_windowed[si]) and clen > 0 and sh.topk[si].ctx != null) {
         // Non-indexer core layer inheriting `topk` from a pre-core layer on `q >= 1`: drop picks older than
@@ -798,8 +806,9 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
         if (p0 + b > win_tok) {
             const Ls = b - a;
             const eff_r: usize = if (sh.topk_ratio[si] > 0) sh.topk_ratio[si] else r;
-            const lo_h = try sc.a.alloc(i32, Ls);
-            defer sc.a.free(lo_h);
+            var lo_h_local: [mla_joined.max_joined_rows]i32 = undefined;
+            const lo_h = try scratch(i32, sc.a, &lo_h_local, Ls);
+            defer if (lo_h.len > lo_h_local.len) sc.a.free(lo_h);
             for (lo_h, 0..) |*v, i| v.* = @intCast(((p0 + a + i + 1) -| win_tok) / eff_r);
             const lo_arr = try sc.ints(lo_h, &.{ ci(Ls), 1 });
             const filtered = try sc.where(try sc.ge(sh.topk[si], lo_arr), sh.topk[si], try sc.i(-1));
@@ -1112,8 +1121,9 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     // Every span's epilogue writes its rows into the first span's buffer, so the grouped projection reads one input
     // and no join copies the spans.
     const write_grouped = fold and n_spans > 1 and !full_span and mlx.engine.isStream(sc.s);
-    const heads = try sc.a.alloc(A, if (write_grouped or full_span) 1 else n_spans);
-    defer sc.a.free(heads);
+    var heads_local: [16]A = undefined;
+    const heads = try scratch(A, sc.a, &heads_local, if (write_grouped or full_span) 1 else n_spans);
+    defer if (heads.len > heads_local.len) sc.a.free(heads);
     // Hoist FP4 compressed KV dequant once per layer across all spans in its own child scope so `dsv41_dequant_comp_fp4`
     // unpacks only the live `(p0 + L) / ratio` rows once and releases the table before `attnOut` runs.
     {
@@ -1213,6 +1223,7 @@ pub fn windowLo(pos: usize, window: usize, floor: ?usize) usize {
 
 /// The window rows `[lo, p0 + b)`: the ring's rows below `p0`, then this chunk's `kv` rows.
 fn windowKeys(sc: *Scope, ls: *const store_mod.LState, kv: A, lo: usize, p0: usize, b: usize) !A {
+    if (lo == p0 and b == dim(kv, 0)) return kv;
     var parts: [2]A = undefined;
     var np: usize = 0;
     if (lo < p0) {
@@ -1234,9 +1245,13 @@ pub fn joinSpanPicks(sc: *Scope, topks: []const A, rows: []const usize) !A {
         dt = mlx.mlx_array_dtype(t);
     };
     if (K == 0) return none;
+    if (for (topks) |t| {
+        if (t.ctx == null or dim(t, 1) != K) break false;
+    } else true) return sc.concat(topks, 0);
     const no_pick = try sc.astype(try sc.i(-1), dt);
-    const parts = try sc.a.alloc(A, topks.len);
-    defer sc.a.free(parts);
+    var parts_local: [64]A = undefined;
+    const parts = try scratch(A, sc.a, &parts_local, topks.len);
+    defer if (parts.len > parts_local.len) sc.a.free(parts);
     for (topks, rows, parts) |t, n, *p| {
         const kk = if (t.ctx != null) dim(t, 1) else 0;
         const fill = if (kk < K) try sc.broadcast(no_pick, &.{ ci(n), ci(K - kk) }) else none;
@@ -1254,10 +1269,12 @@ fn fullSpanHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, q
     const L = dim(q, 0);
     const n_spans = (L + span - 1) / span;
     const pf = ctx.prof(L);
-    const topks = try sc.a.alloc(A, n_spans);
-    defer sc.a.free(topks);
-    const rows = try sc.a.alloc(usize, n_spans);
-    defer sc.a.free(rows);
+    var topks_local: [64]A = undefined;
+    const topks = try scratch(A, sc.a, &topks_local, n_spans);
+    defer if (topks.len > topks_local.len) sc.a.free(topks);
+    var rows_local: [64]usize = undefined;
+    const rows = try scratch(usize, sc.a, &rows_local, n_spans);
+    defer if (rows.len > rows_local.len) sc.a.free(rows);
     for (0..n_spans) |si| {
         var ssc = sc.child();
         defer ssc.deinit();
@@ -1404,6 +1421,21 @@ const PreJoined = struct {
 /// `q_flat` (`wq_b`, `[L, H*hd]`, or none when `pre.q_roped` is supplied) are its rows of projections that read no
 /// state, so a joined layer makes them once for every request (`attentionRows`); `z` the mixes the kernel rides.
 fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, in: [3]A, q_flat: A, p0: usize, sh: *Shared, z: ?A, pre: PreJoined) !DecodeHeads {
+    var decode_args = try prepareHeads(sc, ctx, st, li, h, L, in, q_flat, p0, sh, z, pre);
+    var grouped = false;
+    var rode_split: ?kernels.HcSplit = null;
+    decode_args.grouped = &grouped;
+    decode_args.split = &rode_split;
+    const o = if (pre.span_dst) |sd|
+        try mla_joined.attnDecodeSpan(sc, decode_args, sd)
+    else
+        try kernels.attnDecode(sc, decode_args);
+    if (ctx.prof(L)) |p| try p.mark(.core, &.{o});
+    if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
+    return .{ .o = o, .grouped = grouped, .split = rode_split };
+}
+
+fn prepareHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, in: [3]A, q_flat: A, p0: usize, sh: *Shared, z: ?A, pre: PreJoined) !kernels.DecodeArgs {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const ls = &st.layers[li];
@@ -1473,9 +1505,7 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
         try t.put("a_q_{d}", .{li}, q);
         if (picks.topk.ctx != null) try t.put("a_topk_{d}", .{li}, picks.topk);
     }
-    var grouped = false;
-    var rode_split: ?kernels.HcSplit = null;
-    const decode_args: kernels.DecodeArgs = .{
+    return .{
         .q = q,
         .ring = ls.win.buf.array,
         .comp = if (picks.store) |st_c| st_c.buf.array else picks.comp_rows,
@@ -1495,19 +1525,10 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
         .ratio = picks.ratio,
         // Grouped, the heads are the output projection's banks as they leave: no transposed copy from two rows on.
         .mixes = if (z) |zz| .{ .z = zz, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null,
-        .split = &rode_split,
         .apart = ctx.attn_apart,
         .nax = ctx.attn_nax,
         .groups = if (ctx.tap == null and ctx.trace == null and w_mod.width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
-        .grouped = &grouped,
     };
-    const o = if (pre.span_dst) |sd|
-        try mla_joined.attnDecodeSpan(sc, decode_args, sd)
-    else
-        try kernels.attnDecode(sc, decode_args);
-    if (pf) |p| try p.mark(.core, &.{o});
-    if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
-    return .{ .o = o, .grouped = grouped, .split = rode_split };
 }
 
 /// The output projection of decode heads `dh` (every request's rows of a joined layer, or one request's), expanding into
@@ -1545,8 +1566,9 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
     const in = try attnQuery(sc, ctx, ly, h, ctx.maxJoinedRows());
 
     // One flat position vector across every segment's rows feeds fused wq_b tail RoPE, ratio-1 compression, and indexer Q RoPE.
-    const pos_host = try sc.a.alloc(i32, L);
-    defer sc.a.free(pos_host);
+    var pos_host_local: [mla_joined.max_joined_rows]i32 = undefined;
+    const pos_host = try scratch(i32, sc.a, &pos_host_local, L);
+    defer if (pos_host.len > pos_host_local.len) sc.a.free(pos_host);
     var all_no_floor = true;
     var any_clen = false;
     for (segs) |sg| {
@@ -1621,8 +1643,9 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
     // Collapse all joined segments' in-place KV window ring writes into a single batched launch (up to 8 rings/dispatch).
     var ring_done_all = false;
     if (n > 1 and fus and mlx.engine.isStream(sc.s)) {
-        const targets = try sc.a.alloc(mla_joined.RingTarget, n);
-        defer sc.a.free(targets);
+        var targets_local: [store_mod.max_joined_slots]mla_joined.RingTarget = undefined;
+        const targets = try scratch(mla_joined.RingTarget, sc.a, &targets_local, n);
+        defer if (targets.len > targets_local.len) sc.a.free(targets);
         for (segs, 0..) |sg, i| {
             const ls = &sg.st.layers[li];
             targets[i] = .{ .ring = ls.win.buf.array, .cap = ls.win.cap, .row = sg.row, .rows = sg.rows };
@@ -1654,17 +1677,16 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
         }
     };
 
+    var slots: [mla_joined.max_joined_rows]mla_joined.SpanSlot = undefined;
+    const batch = use_span and n <= slots.len and L <= mla_joined.max_joined_rows and ctx.attn_nax and
+        kernels.attnDecodeNaxFits(c.heads, c.head_dim, mlx.mlx_array_dtype(q_all), ctx.act, false, 0);
     for (segs, 0..) |sg, i| {
-        const clen_sg = if (ly.ratio > 0) (sg.p0 + sg.rows) / ly.ratio else 0;
-        // `c.latest(..., isKvSource)` is unreachable when `ly.ratio == 0` (e.g. layers 0..1 before the first KV source).
-        const urows_hit = clen_sg > 0 and sg.sh.urows[0].ctx != null and sg.sh.usrc[0] == c.latest(li, Config.isKvSource) and sg.sh.uclen[0] == clen_sg;
-        _ = urows_hit;
         var sg_sc = ctx.scope();
         defer sg_sc.deinit();
         const r0 = sg.row;
         const r1 = sg.row + sg.rows;
         var mine: [3]A = .{ none, none, none };
-        if (in[0].ctx != null) mine[0] = try sg_sc.slice(in[0], 0, r0, r1);
+        if (ly.idx != null and idx_all == null and in[0].ctx != null) mine[0] = try sg_sc.slice(in[0], 0, r0, r1);
         if (!ring_done_all and in[1].ctx != null) mine[1] = try sg_sc.slice(in[1], 0, r0, r1);
         if (!comp_done_all and in[2].ctx != null) mine[2] = try sg_sc.slice(in[2], 0, r0, r1);
         const pre: PreJoined = .{
@@ -1675,6 +1697,15 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
             .span_dst = if (use_span) .{ .into = joined_out, .first = r0, .rows = L } else null,
             .idx = if (idx_all) |ia| .{ .q = try sg_sc.slice(ia.q, 0, r0, r1), .wts = try sg_sc.slice(ia.wts, 0, r0, r1) } else null,
         };
+        if (batch) {
+            // Retain slot-local projections and picks until all segments are ready.
+            var args = try prepareHeads(&sg_sc, ctx, sg.st, li, try sg_sc.slice(h, 0, r0, r1), sg.rows, mine, none, sg.p0, sg.sh, null, pre);
+            args.q = try attn_sc.share(args.q);
+            if (args.comp.ctx != null) args.comp = try attn_sc.share(args.comp);
+            if (args.topk.ctx != null) args.topk = try attn_sc.share(args.topk);
+            slots[i] = .{ .args = args, .first = r0 };
+            continue;
+        }
         const dh = try decodeHeads(&sg_sc, ctx, sg.st, li, try sg_sc.slice(h, 0, r0, r1), r1 - r0, mine, none, sg.p0, sg.sh, null, pre);
         if (use_span) {
             if (joined_out.ctx == null) joined_out = try attn_sc.keep(sg_sc.out(dh.o));
@@ -1684,6 +1715,7 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
             os[i] = try attn_sc.keep(sg_sc.out(dh.o));
         }
     }
+    if (batch) joined_out = try mla_joined.decodeBatch(&attn_sc, q_all, slots[0..n]);
     const res = blk: {
         var post_sc = ctx.scope();
         defer post_sc.deinit();
@@ -2501,7 +2533,7 @@ test "dsv41 attnIn: stacked STQ in_shared matches unsharded bit-exact for shared
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2590,7 +2622,7 @@ test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2656,7 +2688,7 @@ test "dsv41 attnInWideShared: supports 3-proj in_shared (sh.count == 3)" {
             .attn_apart = false,
             .rows = .{},
             .prefill_int8 = false,
-            .max_joined_rows = 16,
+            .max_joined_rows = 64,
             .pass_fixed = null,
             .trace = null,
             .tap = null,
@@ -2782,7 +2814,7 @@ test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned ha
         .attn_apart = false,
         .rows = .{},
         .prefill_int8 = false,
-        .max_joined_rows = 16,
+        .max_joined_rows = 64,
         .pass_fixed = null,
         .trace = null,
         .tap = null,
@@ -2910,7 +2942,7 @@ test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and com
         .attn_apart = false,
         .rows = .{},
         .prefill_int8 = false,
-        .max_joined_rows = 16,
+        .max_joined_rows = 64,
         .pass_fixed = null,
         .trace = null,
         .tap = null,
@@ -2924,4 +2956,15 @@ test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and com
     // p0=0, L=17, ratio=32 => nc_total == 0 while comp_ref.buf.array is null (unreserved State).
     const got = try tryHoistFp4Comp(&sc, ctx, &st, 0, &ly, &sh, 0, 17, 2, true);
     try testing.expect(got.ctx == null);
+}
+
+test "dsv41_mla: joined position scratch fits eight slots of eight rows and spills beyond capacity" {
+    const t = std.testing;
+    var local: [mla_joined.max_joined_rows]i32 = undefined;
+    const pos = try scratch(i32, t.failing_allocator, &local, 8 * 8);
+    try t.expectEqual(64, pos.len);
+    try t.expect(pos.ptr == local[0..].ptr);
+    const extra = try scratch(i32, t.allocator, &local, local.len + 1);
+    defer if (extra.len > local.len) t.allocator.free(extra);
+    try t.expectEqual(local.len + 1, extra.len);
 }

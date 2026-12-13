@@ -7,6 +7,7 @@ pub const tests = .{
     @import("qwen4_store_test.zig"),
     @import("qwen_vision.zig"),
     @import("qwen4_gdn.zig"),
+    @import("qwen4_attn.zig"),
     @import("qwen4_config.zig"),
     @import("qwen4_forward.zig"),
     @import("qwen4_forward_test.zig"),
@@ -45,11 +46,13 @@ pub const tests = .{
     @import("qwen4_plan.zig"),
     @import("qwen4_cache_bias_test.zig"),
     @import("qwen4_loop_test.zig"),
+    @import("qwen4_mtp.zig"),
 };
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.
 pub const host_tests = .{
     @import("qwen4_bill_test.zig"),
     @import("qwen4_chat.zig"),
+    @import("qwen4_hc_pick.zig"),
     @import("qwen4_loop.zig"),
 };

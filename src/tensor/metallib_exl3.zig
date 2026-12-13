@@ -692,7 +692,7 @@ fn resolveFoldGatedOrRg(
     const kind: common.RgKind = if (mixed and std.mem.startsWith(u8, rest, "pair_prepared_")) blk: {
         rest = rest["pair_prepared_".len..];
         break :blk .pair_prepared;
-    } else if (mixed and std.mem.startsWith(u8, rest, "down_prepared_")) blk: {
+    } else if (std.mem.startsWith(u8, rest, "down_prepared_")) blk: {
         rest = rest["down_prepared_".len..];
         break :blk .down_prepared;
     } else if (mixed and std.mem.startsWith(u8, rest, "pair_split_")) blk: {
@@ -821,10 +821,11 @@ pub fn resolveFoldTyped(
         if (!q.tr_simd and common.findIntTarg(targs, "S_UNR") != 2) return false;
         if (common.findIntTarg(targs, "S_GROUPS") != 1 or common.findIntTarg(targs, "S_FOLD") != 0) return false;
         const s_idim = common.findIntTarg(targs, "S_IDIM") orelse return false;
+        const s_odim = common.findIntTarg(targs, "S_ODIM") orelse return false;
         const s_nsplit = common.findIntTarg(targs, "S_NSPLIT") orelse return false;
-        if (s_idim <= 0 or s_nsplit <= 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
+        if (s_idim <= 0 or s_odim <= 0 or s_nsplit <= 0 or @rem(s_idim, 128) != 0 or @rem(s_odim, 128) != 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
         const s_chunk = common.findIntTarg(targs, "S_CHUNK") orelse return false;
-        if (s_chunk <= 0 or @rem(s_chunk, 32) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
+        if (s_chunk < 128 or @rem(s_chunk, 128) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
         if (!common.admittedSingleRate(q.b_codec.cb, q.b_rate_n)) return false;
         if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(q.b_rate_n))) return false;
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}", .{
@@ -1176,6 +1177,23 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
         return true;
     }
     return false;
+}
+
+/// Emits a standalone `.metal` slice for a single EXL3 kernel host name (fast AIR forensics).
+pub fn emitSingleKernel(out: *std.ArrayList(u8), a: std.mem.Allocator, target_fname: []const u8) !bool {
+    const all_lists = [_][]const KernelSpec{
+        &moe.static_simd_specs,
+        &moe.single_simd_specs,
+        &dense.rows_finish_specs,
+        &dense.stq_embed_specs,
+        &dense.rows_simd_specs,
+        &rg.rg_simd_specs,
+        &rg.fz_simd_specs,
+        &dense.gemm_nax_specs,
+        &dense.rows_nax_specs,
+        &rg.fz_nax_specs,
+    };
+    return custom.emitSingleKernelFromLists(out, a, &all_lists, target_fname);
 }
 
 test "adaptive trunk columns specialize each rank within the resident pitch" {
@@ -1996,7 +2014,8 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
                         try check(base ++ group, base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
                     }
                 };
-                inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2" }) |group| {
+                inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2", "_g4" }) |group| {
+                    if (comptime snax.len == 0 and std.mem.eql(u8, group, "_g4")) continue;
                     const base = "sushi_exl3_fz_" ++ stage;
                     try check(base ++ group ++ snax, base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
                 };

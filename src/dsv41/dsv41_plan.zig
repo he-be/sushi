@@ -245,13 +245,31 @@ pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
     const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids };
     const runOne = struct {
         fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
-            return recordOnePass(c.m, alloc, c.probe, c.reach, c.fill, c.ids_kind, driver);
+            return recordOnePass(c.m, alloc, c.probe, c.reach, c.fill, c.ids_kind, driver, null);
         }
     }.f;
     return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids_kind = ids_kind }, runOne);
 }
 
-fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver) !plan_trace.Trace {
+/// Fixed dry owners belong to prep, outside the measured recorder. Reuse them
+/// within one TP mode for batch drafts (read-only rings) and joined finishes
+/// (writes only stage rings, never reads their contents). Keep joined forwards
+/// and single-request drafts isolated: they can bind or mutate request state.
+const DryRequests = struct {
+    slots: []dsv41_model.Request = &.{},
+    phase: ?Phase = null,
+    made: usize = 0,
+
+    fn deinit(self: *DryRequests, gpa: std.mem.Allocator) void {
+        for (self.slots[0..self.made]) |*r| {
+            r.model = null;
+            r.deinit();
+        }
+        if (self.slots.len != 0) gpa.free(self.slots);
+    }
+};
+
+fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, shared: ?*DryRequests) !plan_trace.Trace {
     try ensureSpecFixed(m);
     if (probe.phase == .draft and probe.draft_sampled and m.onEngine()) {
         try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
@@ -293,19 +311,18 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         m.pass_fixed = held_pf;
     }
 
-    var reqs: [16]dsv41_model.Request = undefined;
-    var req_made: usize = 0;
-    defer for (reqs[0..req_made]) |*r| {
-        // Dry probe requests must never trim or park their dry stores onto `m` on teardown.
-        r.model = null;
-        r.deinit();
-    };
+    var local: DryRequests = .{};
+    defer local.deinit(gpa);
+    const requests = shared orelse &local;
+    if (requests.slots.len == 0 and probe.groups.len > 0)
+        requests.slots = try gpa.alloc(dsv41_model.Request, if (shared != null) store_mod.max_joined_slots else probe.groups.len);
+    const reqs = requests.slots[0..probe.groups.len];
 
-    var seg_ids: [16][cfg_mod.ring_slack]u32 = undefined;
-    var segs: [16]dsv41_forward.Seg = undefined;
-    var rptrs: [16]*dsv41_model.Request = undefined;
-    var t1s: [16]u32 = undefined;
-    var accepteds_buf: [16]usize = undefined;
+    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
+    var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
+    var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
+    var t1s: [store_mod.max_joined_slots]u32 = undefined;
+    var accepteds_buf: [store_mod.max_joined_slots]usize = undefined;
 
     const ids_buf = try gpa.alloc(u32, @max(probe.rows, 1));
     defer gpa.free(ids_buf);
@@ -350,13 +367,17 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
             },
             .joined, .draft_batch, .finish_verify_joined => {
                 for (0..probe.groups.len) |i| {
-                    reqs[i] = try dsv41_model.Request.init(gpa, 0);
-                    req_made = i + 1;
-                    const gl = dsv41_model.lend(m, &reqs[i]);
-                    defer gl.end();
                     const ni = if (i < probe.ns.len) probe.ns[i] else probe.n;
-                    try dryState(m, ni, reach);
-                    try m.makeRequestLogits(&reqs[i]);
+                    if (i < requests.made) {
+                        try reseedDryState(m, &reqs[i].state.?, ni);
+                    } else {
+                        reqs[i] = try dsv41_model.Request.init(gpa, 0);
+                        requests.made = i + 1;
+                        const gl = dsv41_model.lend(m, &reqs[i]);
+                        defer gl.end();
+                        try dryState(m, ni, reach);
+                        try m.makeRequestLogits(&reqs[i]);
+                    }
                     rptrs[i] = &reqs[i];
                     const w: usize = probe.groups[i];
                     spreadIds(&m.cfg, seg_ids[i][0..w], ids_kind, false);
@@ -444,7 +465,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
             },
             .draft_batch => {
                 const n = probe.groups.len;
-                var drafts: [16]dsv41_forward.Draft = undefined;
+                var drafts: [store_mod.max_joined_slots]dsv41_forward.Draft = undefined;
                 try dsv41_forward.draftBatch(m, rptrs[0..n], t1s[0..n], probe.groups[0..n], probe.draft_heads, drafts[0..n]);
                 for (drafts[0..n]) |*d| d.deinit();
             },
@@ -472,11 +493,15 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
 /// Records `probe` under `.zeros` and `.ramp` fills and verifies identical trace shape, ask sizes, dispatch levels,
 /// and wait points across both fills (`D2`).
 pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize) !Passes {
+    return recordCheckedWith(m, gpa, probe, reach, null);
+}
+
+fn recordCheckedWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, shared: ?*DryRequests) !Passes {
     const Seed = struct { fill: core.Fill, ids: Ids };
-    const Ctx = struct { m: *Model, probe: Probe, reach: usize };
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize, shared: ?*DryRequests };
     const runOne = struct {
         fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
-            return recordOnePass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver);
+            return recordOnePass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver, c.shared);
         }
     }.f;
     var mm: plan.probe.Mismatch = undefined;
@@ -485,7 +510,7 @@ pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         Seed{ .fill = .zeros, .ids = .zeros },
         Seed{ .fill = .ramp, .ids = .spread },
         &mm,
-        Ctx{ .m = m, .probe = probe, .reach = reach },
+        Ctx{ .m = m, .probe = probe, .reach = reach, .shared = shared },
         runOne,
     ) catch |e| switch (e) {
         error.ProbeDataSteers => {
@@ -521,10 +546,14 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
 pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
 
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
+    try measureWith(m, p, probe, null);
+}
+
+fn measureWith(m: *Model, p: *Plans, probe: Probe, shared: ?*DryRequests) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.planned_size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
     if (@import("builtin").is_test and m.adaptive_tp and tp.planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
-    var passes = try recordChecked(m, p.gpa, probe, p.reach);
+    var passes = try recordCheckedWith(m, p.gpa, probe, p.reach, shared);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
 }
@@ -537,7 +566,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
     };
     errdefer p.deinit();
 
@@ -769,12 +798,12 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                     probes += 1;
                 }
                 if (m.dspark != null and nrows >= 3) {
-                    const v_w: u32 = @intCast(@min(@as(usize, m.cfg.dspark.block) + 1, nrows));
+                    const v_w = probeVerifyRows(m, nrows);
                     if (v_w >= 2) {
-                        var vgroups: [16]u32 = @splat(1);
+                        var vgroups: [store_mod.max_joined_slots]u32 = @splat(1);
                         vgroups[0] = v_w;
                         const slots = nrows - v_w + 1;
-                        var vns: [16]usize = @splat(reach -| v_w);
+                        var vns: [store_mod.max_joined_slots]usize = @splat(reach -| v_w);
                         try measureProbe(m, p, .{
                             .phase = .joined,
                             .rows = nrows,
@@ -808,7 +837,9 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         defer m.serves_rows = was_serves;
         m.serves_rows = true;
         var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = reach, .joined = p.joined };
-        try ticks.widest(Measure{ .p = p });
+        var requests: DryRequests = .{};
+        defer requests.deinit(gpa);
+        try ticks.widest(Measure{ .p = p, .requests = &requests });
         probes += ticks.ran;
     }
 
@@ -1765,6 +1796,10 @@ pub fn groupVerifyMax(m: *const Model) usize {
     return @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
 }
 
+pub fn probeVerifyRows(m: *const Model, rows: usize) u32 {
+    return @intCast(@min(groupVerifyMax(m), rows));
+}
+
 /// Whether the load's grouped DSpark ticks run on its narrow plans: it joins rows inside what the plans measured,
 /// and a whole block's verify rows fit a request's logits blocks and its rollback slack. A tick of any other load
 /// runs in the wide region.
@@ -1784,7 +1819,7 @@ pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const
     const p = region.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     var total_b: usize = 0;
     for (widths) |w| total_b += w;
-    if (p.joined <= 1 or widths.len == 0 or widths.len > 16 or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
+    if (p.joined <= 1 or widths.len == 0 or widths.len > store_mod.max_joined_slots or widths.len > store_mod.joinedSlotsCap() or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -1801,7 +1836,7 @@ pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, acce
     const region = try ForwardRegion.begin(m, groupForwardPlans(m, reqs));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
-    if (p.joined <= 1 or reqs.len == 0 or reqs.len > 16 or reqs.len > p.joined) return error.Dsv41RowsWidth;
+    if (p.joined <= 1 or reqs.len == 0 or reqs.len > store_mod.max_joined_slots or reqs.len > store_mod.joinedSlotsCap() or reqs.len > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -1815,9 +1850,17 @@ pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, acce
 /// Sizes the narrow region by a probe (`record`).
 const Measure = struct {
     p: *Plans,
+    requests: *DryRequests,
 
     fn run(self: Measure, m: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
-        try measureProbe(m, self.p, probe);
+        const reuse = m.onEngine() and (probe.phase == .finish_verify_joined or
+            (probe.phase == .draft_batch and probe.groups.len > 1));
+        // Never feed a draft rings written by a previous finish.
+        if (reuse and self.requests.phase != probe.phase) {
+            self.requests.deinit(self.p.gpa);
+            self.requests.* = .{ .phase = probe.phase };
+        }
+        try measureWith(m, self.p, probe, if (reuse) self.requests else null);
     }
 };
 
@@ -1838,7 +1881,7 @@ pub const DrySession = struct {
     held_pick_turn: u1,
     held_ids: ?mlx.mlx_array,
     held_pf: ?*store_mod.PassFixed,
-    reqs: [16]dsv41_model.Request = undefined,
+    reqs: []dsv41_model.Request = &.{},
     req_made: usize = 0,
     own_seeded: bool = false,
     ids_buf: []u32 = &.{},
@@ -1875,6 +1918,7 @@ pub const DrySession = struct {
         m.pass_fixed = null;
         dsv41_model.resetState(m);
         errdefer self.deinit();
+        self.reqs = try gpa.alloc(dsv41_model.Request, store_mod.max_joined_slots);
 
         var prep_driver: plan.Driver = .{ .gpa = gpa };
         defer prep_driver.deinit();
@@ -1894,6 +1938,10 @@ pub const DrySession = struct {
             r.deinit();
         }
         self.req_made = 0;
+        if (self.reqs.len > 0) {
+            self.gpa.free(self.reqs);
+            self.reqs = &.{};
+        }
         dsv41_model.resetState(m);
         if (self.probe_suppress) |a| {
             _ = mlx.mlx_array_free(a);
@@ -1956,11 +2004,11 @@ pub const DrySession = struct {
             s: *DrySession,
             probe: Probe,
             ids_kind: Ids,
-            seg_ids: [16][cfg_mod.ring_slack]u32 = undefined,
-            segs: [16]dsv41_forward.Seg = undefined,
-            rptrs: [16]*dsv41_model.Request = undefined,
-            t1s: [16]u32 = undefined,
-            accepteds_buf: [16]usize = undefined,
+            seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined,
+            segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined,
+            rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined,
+            t1s: [store_mod.max_joined_slots]u32 = undefined,
+            accepteds_buf: [store_mod.max_joined_slots]usize = undefined,
         };
         var ps: PassState = .{ .s = self, .probe = probe, .ids_kind = ids_kind };
 
@@ -2125,7 +2173,7 @@ pub const DrySession = struct {
                     },
                     .draft_batch => {
                         const n = pr.groups.len;
-                        var drafts: [16]dsv41_forward.Draft = undefined;
+                        var drafts: [store_mod.max_joined_slots]dsv41_forward.Draft = undefined;
                         try dsv41_forward.draftBatch(mdl, st_in.rptrs[0..n], st_in.t1s[0..n], pr.groups[0..n], pr.draft_heads, drafts[0..n]);
                         for (drafts[0..n]) |*d| d.deinit();
                     },
@@ -2192,8 +2240,8 @@ pub const GroupTicks = struct {
     pub fn forward(self: *GroupTicks, groups: []const u32, at: usize, sink: anytype) !void {
         var total: usize = 0;
         for (groups) |g| total += g;
-        if (groups.len < 2 or groups.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
-        var ns: [16]usize = @splat(at);
+        if (groups.len < 2 or groups.len > store_mod.max_joined_slots or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [store_mod.max_joined_slots]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .joined, .rows = total, .groups = groups, .ns = ns[0..groups.len], .lazy_head = self.m.lazy_head, .route_spec = self.m.route_spec });
         self.ran += 1;
         if (total > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and self.m.dspark_exact and exl3.kernels.gemmNaxOn()) {
@@ -2207,8 +2255,8 @@ pub const GroupTicks = struct {
     pub fn finish(self: *GroupTicks, blocks: []const u32, accepteds: []const usize, at: usize, sink: anytype) !void {
         var total: usize = 0;
         for (blocks) |w| total += w;
-        if (blocks.len == 0 or blocks.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
-        var ns: [16]usize = @splat(at);
+        if (blocks.len == 0 or blocks.len > store_mod.max_joined_slots or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [store_mod.max_joined_slots]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .finish_verify_joined, .rows = total, .groups = blocks, .ns = ns[0..blocks.len], .accepteds = accepteds });
         self.ran += 1;
         _ = &ns;
@@ -2218,8 +2266,8 @@ pub const GroupTicks = struct {
     pub fn drafts(self: *GroupTicks, widths: []const u32, at: usize, sink: anytype) !void {
         var total: usize = 0;
         for (widths) |d| total += d;
-        if (widths.len == 0 or widths.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
-        var ns: [16]usize = @splat(at);
+        if (widths.len == 0 or widths.len > store_mod.max_joined_slots or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [store_mod.max_joined_slots]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .draft_batch, .rows = total, .groups = widths, .ns = ns[0..widths.len], .draft_heads = .conf });
         self.ran += 1;
         _ = &ns;
@@ -2227,7 +2275,7 @@ pub const GroupTicks = struct {
 
     /// `groups` requests over `total` rows, the rows handed out front first: each request takes the widest block
     /// that leaves a row for every request after it. Returns the count of blocks (requests of two rows or more).
-    fn frontSplit(self: *const GroupTicks, total: usize, groups: usize, out: *[16]u32) usize {
+    fn frontSplit(self: *const GroupTicks, total: usize, groups: usize, out: *[store_mod.max_joined_slots]u32) usize {
         const v = self.blockMax();
         var left = total;
         var blocks: usize = 0;
@@ -2243,10 +2291,10 @@ pub const GroupTicks = struct {
     /// `k` blocks over the joined rows, the rows left over as plain requests: as evenly as the rows go, or `front`
     /// first (each block the widest that leaves two rows to every block after it). Returns the count of requests,
     /// or null when the joined rows do not hold `k` blocks beside another request.
-    fn blockSplit(self: *const GroupTicks, k: usize, front: bool, out: *[16]u32) ?usize {
+    fn blockSplit(self: *const GroupTicks, k: usize, front: bool, out: *[store_mod.max_joined_slots]u32) ?usize {
         const v = self.blockMax();
         const room = if (k == 1) self.joined -| 1 else self.joined;
-        if (v < 2 or k == 0 or k > 16 or k * 2 > room) return null;
+        if (v < 2 or k == 0 or k > store_mod.max_joined_slots or k * 2 > room) return null;
         const base = @min(v, room / k);
         var left = room;
         for (out[0..k], 0..) |*g, i| {
@@ -2254,7 +2302,7 @@ pub const GroupTicks = struct {
             g.* = @intCast(w);
             left -= w;
         }
-        const plain = @min(self.joined - (room - left), 16 - k);
+        const plain = @min(self.joined - (room - left), store_mod.max_joined_slots - k);
         for (out[k..][0..plain]) |*g| g.* = 1;
         return if (k + plain < 2) null else k + plain;
     }
@@ -2264,28 +2312,40 @@ pub const GroupTicks = struct {
     /// every row; and at every count of drafting requests the widest draft a tick hands each.
     pub fn widest(self: *GroupTicks, sink: anytype) !void {
         if (self.blockMax() < 2) return;
-        for (self.depths(false)) |depth| {
+        try self.widestImpl(sink, true);
+    }
+
+    fn widestImpl(self: *GroupTicks, sink: anytype, comptime coalesce: bool) !void {
+        const positions = self.depths(false);
+        for (positions, 0..) |depth, di| {
             const at = depth orelse continue;
             var k: usize = 1;
-            while (k * 2 <= self.joined and k <= 16) : (k += 1) {
-                var splits: [2][16]u32 = undefined;
+            while (k * 2 <= self.joined and k <= store_mod.max_joined_slots) : (k += 1) {
+                var splits: [2][store_mod.max_joined_slots]u32 = undefined;
                 for ([_]bool{ false, true }, 0..) |front, i| {
                     const n = self.blockSplit(k, front, &splits[i]) orelse continue;
                     const groups = splits[i][0..n];
                     if (i > 0 and std.mem.eql(u32, groups, splits[0][0..n])) continue;
                     try self.forward(groups, at, sink);
-                    var accepteds: [16]usize = @splat(0);
-                    try self.finish(groups[0..k], accepteds[0..k], at, sink);
+                    var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
+                    // Both splits trim every block to one row. finishVerifyJoined
+                    // slices fixed buffers at offsets determined by at and keep,
+                    // never by the discarded suffix. The k commits are identical.
+                    if (!coalesce or !front) try self.finish(groups[0..k], accepteds[0..k], at, sink);
                     for (accepteds[0..k], groups[0..k]) |*acc, w| acc.* = w - 1;
                     try self.finish(groups[0..k], accepteds[0..k], at, sink);
                 }
             }
             k = 1;
-            while (k < self.joined and k <= 16) : (k += 1) {
+            while (k < self.joined and k <= store_mod.max_joined_slots) : (k += 1) {
+                // draftBatch reads min(window, n) keys via Ring.read (take).
+                // Once full, only index, position and attnDsparkNax metadata
+                // values change. One request takes draftMeasuredWith instead.
+                if (coalesce and di != 0 and k > 1 and at >= self.m.cfg.window) continue;
                 const max_w = self.draftMax(k);
                 if (max_w == 0) continue;
                 const cap_total = @min(self.joined, k * max_w);
-                var widths: [16]u32 = undefined;
+                var widths: [store_mod.max_joined_slots]u32 = undefined;
                 GroupTicks.frontDraftSplit(max_w, cap_total, widths[0..k]);
                 try self.drafts(widths[0..k], at, sink);
             }
@@ -2311,8 +2371,8 @@ pub const GroupTicks = struct {
             var total: usize = 3;
             while (total <= self.joined) : (total += 1) {
                 const n = @max(@as(usize, 2), (total + v - 1) / v);
-                if (n > 16 or n >= total) continue;
-                var groups: [16]u32 = undefined;
+                if (n > store_mod.max_joined_slots or n >= total) continue;
+                var groups: [store_mod.max_joined_slots]u32 = undefined;
                 const blocks = self.frontSplit(total, n, &groups);
                 const plain = n - blocks;
                 if (plain == 0) seen_plain0 = true;
@@ -2341,8 +2401,8 @@ pub const GroupTicks = struct {
                 while (w <= v) : (w += 1) {
                     const rem = wide_tot - w;
                     const tail_n = @max(@as(usize, 1), (rem + v - 1) / v);
-                    if (1 + tail_n > 16) continue;
-                    var groups: [16]u32 = undefined;
+                    if (1 + tail_n > store_mod.max_joined_slots) continue;
+                    var groups: [store_mod.max_joined_slots]u32 = undefined;
                     groups[0] = @intCast(w);
                     var left = rem;
                     for (groups[1 .. 1 + tail_n], 0..) |*g, i| {
@@ -2353,9 +2413,9 @@ pub const GroupTicks = struct {
                     try self.forward(groups[0 .. 1 + tail_n], deep, sink);
                 }
                 // Ensure a plain `w = 1` segment also runs per-segment compress at `total > 16`.
-                const n_plain1 = @min(@as(usize, 16), @max(@as(usize, 2), (wide_tot - 1 + v - 1) / v) + 1);
+                const n_plain1 = @min(store_mod.max_joined_slots, @max(@as(usize, 2), (wide_tot - 1 + v - 1) / v) + 1);
                 if (n_plain1 < wide_tot) {
-                    var groups: [16]u32 = undefined;
+                    var groups: [store_mod.max_joined_slots]u32 = undefined;
                     _ = self.frontSplit(wide_tot, n_plain1, &groups);
                     try self.forward(groups[0..n_plain1], deep, sink);
                 }
@@ -2372,8 +2432,8 @@ pub const GroupTicks = struct {
                 }
                 if (self.joined > exl3.kernels.DECODE_ROWS_MAX) {
                     const n_hi = @max(@as(usize, 2), (self.joined + v - 1) / v);
-                    if (n_hi <= 16 and n_hi < self.joined) {
-                        var groups: [16]u32 = undefined;
+                    if (n_hi <= store_mod.max_joined_slots and n_hi < self.joined) {
+                        var groups: [store_mod.max_joined_slots]u32 = undefined;
                         _ = self.frontSplit(self.joined, n_hi, &groups);
                         try self.forward(groups[0..n_hi], at, sink);
                     }
@@ -2393,13 +2453,13 @@ pub const GroupTicks = struct {
                 var total_kept: usize = 2;
                 while (total_kept <= self.joined) : (total_kept += 1) {
                     const k = @max(@as(usize, 2), (total_kept + v - 1) / v);
-                    if (k * 2 > self.joined or k > 16) continue;
-                    var blocks: [16]u32 = undefined;
+                    if (k * 2 > self.joined or k > store_mod.max_joined_slots) continue;
+                    var blocks: [store_mod.max_joined_slots]u32 = undefined;
                     if (self.blockSplit(k, false, &blocks) == null) continue;
                     var max_rows: usize = 0;
                     for (blocks[0..k]) |b| max_rows += b;
                     if (total_kept > max_rows) continue;
-                    var accepteds: [16]usize = undefined;
+                    var accepteds: [store_mod.max_joined_slots]usize = undefined;
                     var extra = total_kept - k;
                     for (accepteds[0..k], blocks[0..k]) |*acc, b| {
                         acc.* = @min(extra, b - 1);
@@ -2413,7 +2473,7 @@ pub const GroupTicks = struct {
                 try self.finish(&.{@intCast(v)}, &.{0}, at, sink);
                 try self.finish(&.{@intCast(v)}, &.{v - 1}, at, sink);
                 if (self.joined >= 4) {
-                    var blocks: [16]u32 = undefined;
+                    var blocks: [store_mod.max_joined_slots]u32 = undefined;
                     if (self.blockSplit(2, false, &blocks) != null) {
                         try self.finish(blocks[0..2], &.{ 0, 0 }, at, sink);
                         try self.finish(blocks[0..2], &.{ blocks[0] - 1, blocks[1] - 1 }, at, sink);
@@ -2438,7 +2498,7 @@ pub const GroupTicks = struct {
             var total_b: usize = 2;
             while (total_b <= self.joined) : (total_b += 1) {
                 var chosen_k: usize = 0;
-                const k_lim = @min(self.joined - 1, 16);
+                const k_lim = @min(self.joined - 1, store_mod.max_joined_slots);
                 // Prefer an unhit `k ∈ 2..9` that can realize `total_b` so Markov `M ∈ 2..8` and `k == 9` ride the sweep.
                 var cand: usize = 2;
                 while (cand <= @min(k_lim, 9)) : (cand += 1) {
@@ -2460,7 +2520,7 @@ pub const GroupTicks = struct {
                     }
                 }
                 if (chosen_k == 0) continue;
-                var widths: [16]u32 = undefined;
+                var widths: [store_mod.max_joined_slots]u32 = undefined;
                 GroupTicks.frontDraftSplit(self.draftMax(chosen_k), total_b, widths[0..chosen_k]);
                 if (chosen_k <= 8 and widths[0] > widths[chosen_k - 1] and widths[chosen_k - 1] == 1) hit_uneven = true;
                 try self.drafts(widths[0..chosen_k], deep, sink);
@@ -2469,7 +2529,7 @@ pub const GroupTicks = struct {
             var k_miss: usize = 2;
             while (k_miss <= @min(self.joined - 1, 9)) : (k_miss += 1) {
                 if (hit_k[k_miss] or self.draftMax(k_miss) == 0) continue;
-                var widths: [16]u32 = @splat(1);
+                var widths: [store_mod.max_joined_slots]u32 = @splat(1);
                 try self.drafts(widths[0..k_miss], deep, sink);
             }
             if (!hit_uneven and self.joined >= 3 and self.draftMax(2) >= 2) {
@@ -2635,7 +2695,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
 
 pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const p = m.plans orelse return error.Dsv41NoModel;
-    if (segs.len == 0 or segs.len > 16 or out_views.len < segs.len) return error.Dsv41RowsWidth;
+    if (segs.len == 0 or segs.len > store_mod.max_joined_slots or segs.len > store_mod.joinedSlotsCap() or out_views.len < segs.len) return error.Dsv41RowsWidth;
     var total_rows: usize = 0;
     for (segs) |sg| total_rows += sg.ids.len;
     if (p.joined <= 1 or total_rows == 0 or total_rows > p.joined) return error.Dsv41RowsWidth;
@@ -2794,6 +2854,8 @@ fn modelFlagsMask(m: *const Model) u32 {
         m.pack_kv,
         m.sync_layers,
         m.attn_apart,
+        m.fused and dsv41_kernels.hcExpandMode() == .fp32,
+        m.fused and dsv41_kernels.hcExpandMode() == .tf32,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -2946,7 +3008,7 @@ pub fn restoreFromEnvelope(
     p.* = .{
         .gpa = gpa,
         .reach = reach,
-        .joined = if (joined > 1) @min(joined, @as(usize, @intCast(exl3.project_rows.NAX_ROWS_MAX))) else 0,
+        .joined = if (joined > 1) @min(joined, store_mod.joinedSlotsCap()) else 0,
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,
@@ -2963,6 +3025,25 @@ pub fn restoreFromEnvelope(
 /// Persists `p`'s narrow, encode, and wide_cache envelopes beside the active manifest.
 pub fn saveEnvelope(p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
+}
+
+test "dsv41_plan joined undo skips only writes disjoint from replay history" {
+    // Check physical slots after wraparound, including short Loop rings and
+    // every per-request width of a grouped verify (including 8 x 8).
+    for ([_]usize{ 8, 128 }) |window| {
+        for (window..window + cfg_mod.ring_slack + 1) |cap| {
+            const pos = 3 * cap - 1;
+            for (1..cfg_mod.ring_slack + 1) |rows| {
+                var overlap = false;
+                for (pos - (window - 1)..pos) |old| {
+                    for (pos..pos + rows) |new| {
+                        if (old % cap == new % cap) overlap = true;
+                    }
+                }
+                try std.testing.expectEqual(overlap, dsv41_forward.joinedUndoWidth(cap, window, rows) > 1);
+            }
+        }
+    }
 }
 
 test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1 sharded mode" {
@@ -3063,6 +3144,22 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.borrow_from = std.math.maxInt(u16);
     eng.cache_bias = 0;
     const mk: manifest.Key = .{ .scope = @splat('d'), .build = @splat('3') };
+
+    {
+        const hooks = dsv41_kernels.test_hooks;
+        const tf32 = hooks.hcExpandTf32();
+        const fp32 = hooks.hcExpandFp32();
+        defer hooks.setHcExpand(tf32, fp32);
+        m.fused = true;
+        defer m.fused = false;
+        hooks.setHcExpand(false, false);
+        const chain = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        hooks.setHcExpand(false, true);
+        const wide_key = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        try t.expect(!std.mem.eql(u8, &chain, &wide_key));
+        hooks.setHcExpand(true, false);
+        try t.expect(!std.mem.eql(u8, &wide_key, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
+    }
 
     const k_base = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expectEqualSlices(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
@@ -3276,5 +3373,90 @@ test "dsv41 engram: row-sharded TP2 and TP4 match unsharded bit-exact (plain and
                 }
             }
         }
+    }
+}
+
+test "dsv41 plan widest preserves grouped dispatch and allocation shapes" {
+    const t = std.testing;
+    var m: Model = undefined;
+    m.cfg = try cfg_mod.parseText(cfg_mod.release_config);
+    m.cfg.dspark.block = 7;
+    m.lazy_head = false;
+    m.route_spec = false;
+    m.dspark_exact = false;
+    // Compare the entire shape set against the unpruned sweep. Keep exact
+    // lane order and depths except for runtime-only draft positions and
+    // discarded suffixes of uniformly trimmed blocks.
+    const Shape = struct {
+        phase: Phase,
+        at: usize,
+        widths: [store_mod.max_joined_slots]u32 = @splat(0),
+        trim: bool = false,
+        nax: bool,
+    };
+    const Shapes = std.AutoHashMap(Shape, void);
+    const Counts = struct {
+        shapes: *Shapes,
+        forwards: usize = 0,
+        trims: usize = 0,
+        full: usize = 0,
+        drafts: usize = 0,
+        eight: usize = 0,
+
+        pub fn run(self: *@This(), mdl: *Model, _: std.mem.Allocator, _: usize, p: Probe) !void {
+            var shape: Shape = .{ .phase = p.phase, .at = p.ns[0], .nax = p.lm_head_nax };
+            for (p.ns) |n| try t.expectEqual(shape.at, n);
+            @memcpy(shape.widths[0..p.groups.len], p.groups);
+            if (p.phase == .draft_batch and p.groups.len > 1) shape.at = @min(shape.at, mdl.cfg.window);
+            if (p.phase == .finish_verify_joined and p.accepteds[0] == 0) {
+                shape.trim = true;
+                for (p.groups) |w| try t.expect(w > 1);
+                @memset(shape.widths[0..p.groups.len], 1);
+            }
+            try self.shapes.put(shape, {});
+            switch (p.phase) {
+                .joined => self.forwards += 1,
+                .draft_batch => self.drafts += 1,
+                .finish_verify_joined => {
+                    if (p.accepteds[0] == 0) {
+                        for (p.accepteds) |a| try t.expectEqual(0, a);
+                        self.trims += 1;
+                        return;
+                    }
+                    for (p.groups, p.accepteds) |w, a| try t.expectEqual(w, a + 1);
+                    self.full += 1;
+                },
+                else => unreachable,
+            }
+            if (p.groups.len == 8 and p.rows == 64) {
+                for (p.groups) |w| try t.expectEqual(8, w);
+                self.eight += 1;
+            }
+        }
+    };
+    for ([_]usize{ 4096, 100 }) |reach| {
+        var ticks: GroupTicks = .{ .m = &m, .gpa = t.allocator, .reach = reach, .joined = 64 };
+        var original = ticks;
+        var expected = Shapes.init(t.allocator);
+        defer expected.deinit();
+        var actual = Shapes.init(t.allocator);
+        defer actual.deinit();
+        var baseline: Counts = .{ .shapes = &expected };
+        try original.widestImpl(&baseline, false);
+        var counts: Counts = .{ .shapes = &actual };
+        try ticks.widest(&counts);
+        try t.expectEqual(expected.count(), actual.count());
+        var keys = expected.keyIterator();
+        while (keys.next()) |key| try t.expect(actual.contains(key.*));
+        if (reach == 4096) {
+            try t.expectEqual(456, original.ran);
+            try t.expectEqual(348, ticks.ran);
+        }
+        const depths: usize = if (ticks.depths(false)[1] != null) 2 else 1;
+        try t.expectEqual(55 * depths, counts.forwards);
+        try t.expectEqual(counts.forwards, counts.full);
+        try t.expectEqual(2 * depths, counts.eight);
+        try t.expectEqual(32 * depths, counts.trims);
+        try t.expectEqual(if (reach == 4096) 62 + depths else 63 * depths, counts.drafts);
     }
 }

@@ -420,6 +420,24 @@ pub fn qsaSelectTgFor(rows: c_int) c_int {
     return QSA_SELECT_TG_DEFAULT;
 }
 
+/// Minimum pooled block count where a long-context NAX sheet widens to 512 threads a row
+/// (~98K context at block size 4, where the f32 score sheet spills L2 and the DRAM walk, not
+/// the row count, is the bill). Outputs are identical at every width.
+pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 24576;
+
+/// The long-context sheet arm: only an 11-bit (prefill-width) NAX sheet past
+/// `QSA_SELECT_COMPACT_MIN_NB` widens; decode widths keep the split kernels' own slices.
+pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
+    return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
+}
+
+/// The width a sheet's rows take: a compacted long-context sheet of 64..1023 rows runs 512
+/// threads so its DRAM walk stays saturated, every other shape keeps `qsaSelectTgFor`.
+pub fn qsaSelectTgForSheet(rows: c_int, nb: c_int, nax: bool) c_int {
+    if (qsaSelectCompactFor(rows, nb, nax) != 0 and rows >= 64 and rows < 1024) return 512;
+    return qsaSelectTgFor(rows);
+}
+
 pub var qsa_select_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
 pub fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
@@ -542,7 +560,7 @@ pub fn qsaSelectTopBlocks(
     } else try makeSplitAhead(s, kb);
 
     const kernel = getQsaSelectKernel() catch return null;
-    const tg = qsaSelectTgFor(rows);
+    const tg = qsaSelectTgForSheet(rows, nb, verifyQmmNaxAvailable());
     const digits = qsaSelectDigitBits(rows);
     const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits };
     const sel_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_select_cfgs.get(key) orelse blk: {
@@ -644,6 +662,8 @@ pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
         defer _ = mlx.mlx_array_free(bounds);
         if (try qsaSelectTopBlocks(s, scores, bounds, kb)) |picks| _ = mlx.mlx_array_free(picks);
     }
+    // Note: long-context NAX sheets (256..1023 rows, nb >= QSA_SELECT_COMPACT_MIN_NB) widen to
+    // TGS=512 with DIGITS=11, which the loop above already compiled at rows=64 with zero 75 MiB sheet alloc.
 }
 
 var select_made: [8]c_int = @splat(0);
@@ -946,9 +966,15 @@ pub fn qsaScoreRowsPerChunkFor(per_row: u64, rows: u64) u64 {
     return @max(16, @min(rows, qsaScoreSheetBudget() / per_row));
 }
 
+/// The fused sheet's chunk of rows. Aligned down to the `.h4` threadgroup tile (128 rows) so a
+/// sheet-budget remainder (e.g. 524 -> 512 at 512K, 273 -> 256 at 1M) never launches a
+/// nearly-empty extra `.h4` row-group wave on every sub-chunk. Bit-identical selections.
 pub fn qsaScoreRowsPerChunkFused(n_idx: u64, nb: u64, rows: u64, fused: bool) u64 {
     const per_row: u64 = if (fused) nb * 4 else n_idx * nb * 4;
-    return qsaScoreRowsPerChunkFor(per_row, rows);
+    const raw = qsaScoreRowsPerChunkFor(per_row, rows);
+    const tile: u64 = @intCast(qsaScoreRowsPerTg(.h4, qsaScoreNsg(.h4)));
+    if (fused and raw < rows and raw >= tile) return (raw / tile) * tile;
+    return raw;
 }
 
 /// Prefill transient of the block-gathered QSA path for ONE live layer.
@@ -1076,9 +1102,11 @@ pub fn qsaScoreFusedEnabled() bool {
     return qsa_score_fused_override orelse true;
 }
 
-/// Separate per-side trials for NAX (`sushi_qsa_score`) and pure-SIMD (`sushi_qsa_score_simd`)
-/// so toggling `forceMatrix` in tests or running on non-NAX Apple Silicon never conflates verdicts.
+/// Separate per-side trials for NAX (`sushi_qsa_score`), narrow NAX decode (pure-SIMD warp arm
+/// at S=1..4), and pure-SIMD (`sushi_qsa_score_simd`) so toggling `forceMatrix` in tests or
+/// running across MLX/Cooler sides never conflates verdicts or leaks latched errors.
 var qsa_score_nax_trial: arm_trial.Verdict = .{};
+var qsa_score_nax_narrow_trial: arm_trial.Verdict = .{};
 var qsa_score_simd_trial: arm_trial.Verdict = .{};
 
 fn qsaScoreTrialPtr() *arm_trial.Verdict {
@@ -1101,6 +1129,7 @@ pub fn qsaScoreFusedProbeFailed() bool {
 
 pub fn qsaScoreFusedProbeReset() void {
     qsa_score_nax_trial.reset();
+    qsa_score_nax_narrow_trial.reset();
     qsa_score_simd_trial.reset();
 }
 
@@ -1111,11 +1140,18 @@ pub fn qsaScoreFusedArm(s: mlx.mlx_stream) !void {
     const trial = qsaScoreTrialPtr();
     if (trial.tried(side)) return;
     if (!qsaScoreFusedEnabled() or !qsaScoreTf32Enabled()) return;
-    const ok = if (verifyQmmNaxAvailable())
+    const is_nax = verifyQmmNaxAvailable();
+    const ok = if (is_nax)
         try arm_trial.run(s, qwen4_qsa_state.probeTrial(qsaScoreFusedRunProbeNax), .{s})
     else
         try arm_trial.run(s, qwen4_qsa_state.probeTrial(qsaScoreFusedRunProbeSimd), .{s});
     trial.set(side, ok);
+    if (is_nax and ok and !qsa_score_nax_narrow_trial.tried(side)) {
+        // Narrow S=1..4 decode arm: probe through `arm_trial.run` so any MLX error is dropped cleanly
+        // and the per-side verdict stays independent of the wide NAX verdict above.
+        const narrow_ok = try arm_trial.run(s, qwen4_qsa_state.probeTrial(qsaScoreNaxNarrowProbe), .{s});
+        qsa_score_nax_narrow_trial.set(side, narrow_ok);
+    }
 }
 
 pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
@@ -1263,6 +1299,42 @@ pub const QSA_SCORE_SIMD_TILED_MIN_ROWS: c_int = 16;
 pub fn qsaScoreSimdArmFor(rows: c_int) QsaScoreSimdArm {
     if (qsa_score_simd_arm_override) |v| return v;
     return if (rows >= QSA_SCORE_SIMD_TILED_MIN_ROWS) .tiled else .warp;
+}
+
+/// Narrow NAX decode (#1655 concept): the `sushi_qsa_score` base layout tiles R_TG = 16 rows a
+/// threadgroup (4 simdgroups x 4 rows), so an S=1..4 long-context decode step pads the wide NAX
+/// matmul2d up to 16x and spends tensor-core rows on zeros. Route those rows onto the pure-SIMD
+/// warp arm instead: it stages POOL once into FP32 registers with zero barriers and loops over the
+/// few rows, which is strictly cheaper at decode widths for BOTH `qwen4_moe` (idx_hd 128) and
+/// `qwen4_exp` (idx_hd 256). Gated by its own tolerance probe against the composed tf32 sheet so a
+/// machine where the SIMD arm declines keeps the bit-exact NAX path.
+pub const QSA_SCORE_NAX_NARROW_MAX_ROWS: c_int = 4;
+pub var qsa_score_nax_narrow_override: ?bool = null;
+
+pub fn qsaScoreNaxNarrowEnabled() bool {
+    if (qsa_score_nax_narrow_override) |v| return v;
+    // An explicit wide NAX layout pin (`.base` / `.h4`) takes precedence over the narrow pure-SIMD detour.
+    if (qsa_score_layout_override != null) return false;
+    return qsa_score_nax_narrow_trial.kept(arm_trial.making());
+}
+
+/// Whether a NAX fused-score launch of `rows` queries should take the narrow pure-SIMD path.
+pub fn qsaScoreNaxNarrowServes(rows: c_int) bool {
+    return rows >= 1 and rows <= QSA_SCORE_NAX_NARROW_MAX_ROWS and qsaScoreNaxNarrowEnabled();
+}
+
+/// Probe the narrow warp arm at its minimal corner widths (`1` and `4`, since `rows` is a runtime
+/// argument rather than a PSO template arg), both index-head dims (moe 128 / exp 256), and odd
+/// `nb=701` to pre-warm both warp PSOs and exercise tail lanes + unaligned scalar OUT stores.
+fn qsaScoreNaxNarrowProbe(s: mlx.mlx_stream) bool {
+    const widths = [_]c_int{ 1, QSA_SCORE_NAX_NARROW_MAX_ROWS };
+    const dims = [_]c_int{ 128, 256 };
+    for (dims) |idx_hd| {
+        for (widths) |rows| {
+            if (!qsaScoreFusedProbeLayoutSimd(s, rows, 701, idx_hd, .warp)) return false;
+        }
+    }
+    return true;
 }
 
 /// Pure-Metal SIMD helpers for `sushi_qsa_score_simd` (zero MPP/NAX dependency):
@@ -1718,8 +1790,10 @@ pub fn qsaScoreSimdDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx
 
 fn qsaScoreFusedDispatchNax(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !mlx.mlx_array {
     const qs = mlx.getShape(q);
-    const ps = mlx.getShape(pooled);
     const rows = qs[2];
+    // S=1..4 decode: skip the 16-row wide NAX tile's padding and score on the pure-SIMD warp arm.
+    if (qsaScoreNaxNarrowServes(rows)) return qsaScoreSimdDispatchWithArm(s, q, pooled, .warp);
+    const ps = mlx.getShape(pooled);
     const idx_hd = qs[3];
     const nb = ps[1];
     const layout = qsaScoreLayoutFor(rows);
@@ -2271,7 +2345,13 @@ fn getIdxQNormRopeKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 const IdxQCfgKey = struct { nh: c_int, seq: c_int, hd: c_int, rd: c_int, dtype: mlx.mlx_dtype };
-var idx_q_fused_cfgs = QsaCfgCache(IdxQCfgKey, 1){};
+// Keep the four geometry slots independent for each decode/verify width.
+var idx_q_fused_cfgs: [64]QsaCfgCache(IdxQCfgKey, 1) = @splat(.{});
+
+pub fn cachedIdxQConfig(key: IdxQCfgKey) bool {
+    if (key.seq < 1 or key.seq > idx_q_fused_cfgs.len) return false;
+    return idx_q_fused_cfgs[@intCast(key.seq - 1)].get(key) != null;
+}
 
 pub fn fusedIdxQNormRopeApplies(
     s: mlx.mlx_stream,
@@ -2314,9 +2394,11 @@ pub fn fusedIdxQNormRope(
     const dt = mlx.mlx_array_dtype(qk);
 
     const key = IdxQCfgKey{ .nh = nh, .seq = seq, .hd = hd, .rd = rd, .dtype = dt };
-    const kept = seq <= 32;
+    const kept = seq <= idx_q_fused_cfgs.len;
     const cfg = blk: {
-        if (idx_q_fused_cfgs.get(key)) |hit| break :blk hit[0];
+        if (kept) {
+            if (idx_q_fused_cfgs[@intCast(seq - 1)].get(key)) |hit| break :blk hit[0];
+        }
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const oq_shape = [_]c_int{ 1, nh, seq, hd };
@@ -2326,7 +2408,7 @@ pub fn fusedIdxQNormRope(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HD", hd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
-        if (kept) idx_q_fused_cfgs.put(key, .{config});
+        if (kept) idx_q_fused_cfgs[@intCast(seq - 1)].put(key, .{config});
         break :blk config;
     };
     defer if (!kept) {
@@ -4230,6 +4312,47 @@ test "qsa score fused: sizing policy" {
     try testing.expect(fused >= 128);
 }
 
+test "qsa score fused: chunked NAX sheets align down to the 128-row h4 tile" {
+    const saved_sheet = qsa_score_sheet_mb_override;
+    const saved_fused = qsa_score_fused_override;
+    defer {
+        qsa_score_sheet_mb_override = saved_sheet;
+        qsa_score_fused_override = saved_fused;
+    }
+    qsa_score_fused_override = true;
+    qsa_score_sheet_mb_override = 256;
+    // A sheet-budget remainder never launches a nearly-empty extra .h4 row-group wave.
+    try testing.expectEqual(@as(u64, 512), qsaScoreRowsPerChunkFused(4, 128_000, 8192, true));
+    try testing.expectEqual(@as(u64, 256), qsaScoreRowsPerChunkFused(4, 245_000, 8192, true));
+    // Budget < 128 rows keeps the raw chunk (never rounds down to 0!).
+    try testing.expectEqual(@as(u64, 67), qsaScoreRowsPerChunkFused(4, 1_000_000, 8192, true));
+    try testing.expectEqual(@as(u64, 16), qsaScoreRowsPerChunkFused(4, 10_000_000, 8192, true));
+    // A sheet that already fits the whole forward is not chunked at all.
+    try testing.expectEqual(@as(u64, 8192), qsaScoreRowsPerChunkFused(4, 4096, 8192, true));
+    // The composed arm keeps its raw chunk: its sheet is per-head, not the fused one.
+    try testing.expectEqual(qsaScoreRowsPerChunkFor(4 * 128_000 * 4, 8192), qsaScoreRowsPerChunkFused(4, 128_000, 8192, false));
+}
+
+test "qsa score/select policy: qwen4_moe (gqa 8) and qwen4_exp (gqa 12) land the same lever" {
+    // Both models carry `indexer_n_heads = 4`, `indexer_head_dim = 128` and
+    // `indexer_compress_ratio = 4`; gqa only reaches the gather, never the score sheet, so one
+    // score-sheet chunk policy and one select width policy serve both.
+    const saved_sheet = qsa_score_sheet_mb_override;
+    defer qsa_score_sheet_mb_override = saved_sheet;
+    qsa_score_sheet_mb_override = 256;
+    // 256K context, block size 4 -> 65536 pooled blocks.
+    const nb: u64 = 65536;
+    for ([_]c_int{ 8, 12 }) |gqa| {
+        try testing.expect(gqa == 8 or gqa == 12);
+        // Fused chunk: 256 MB / (nb * 4 B) rows, aligned down to the 128-row `.h4` tile.
+        try testing.expectEqual(@as(u64, 1024), qsaScoreRowsPerChunkFused(4, nb, 8192, true));
+        // Long-context NAX sheet width: identical for both models at the same nb.
+        const lc_rows: c_int = 256;
+        try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(lc_rows, @intCast(nb), true));
+        try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(lc_rows, @intCast(nb), false));
+    }
+}
+
 test "qsa score fused: the argpartition decline arm consumes the fused sheet" {
     try mlx.requireGpu();
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -4379,6 +4502,25 @@ test "qsa select tg policy: a pure function of rows" {
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(1));
 }
 
+test "qsa select sheet width: a long-context NAX sheet widens to 512 threads" {
+    // Compact mode and the 512-thread long-context width require both NAX and nb >= the floor.
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, false));
+    // Decode widths (8-bit digits) keep the split kernels' own slices.
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(64, QSA_SELECT_COMPACT_MIN_NB, true));
+    // Rows outside 64..1023 keep the row-count policy.
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, false));
+    // Pre-warm invariant: makeSelectAhead warms rows=64 -> (tg=512, digits=11), covering widened long-context sheets.
+    try testing.expectEqual(qsaSelectTgFor(64), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(qsaSelectDigitBits(64), qsaSelectDigitBits(256));
+}
+
 fn qsaScoreHostRefF32(
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -4410,6 +4552,80 @@ fn qsaScoreHostRefF32(
         }
     }
     return out;
+}
+
+test "qsa score narrow: S=1..4 decode routes off the wide NAX tile with parity at HD=128|256" {
+    // Pure routing policy (qwen4_moe idx_hd=128 and qwen4_exp idx_hd=256 share this gate).
+    try testing.expect(!qsaScoreNaxNarrowServes(0));
+    try testing.expect(!qsaScoreNaxNarrowServes(5));
+    try testing.expect(!qsaScoreNaxNarrowServes(16));
+    const saved_en = qsa_score_nax_narrow_override;
+    defer qsa_score_nax_narrow_override = saved_en;
+    qsa_score_nax_narrow_override = false;
+    try testing.expect(!qsaScoreNaxNarrowServes(1));
+    try testing.expect(!qsaScoreNaxNarrowServes(4));
+    qsa_score_nax_narrow_override = true;
+    for ([_]c_int{ 1, 2, 3, 4 }) |r| try testing.expect(qsaScoreNaxNarrowServes(r));
+    try testing.expect(!qsaScoreNaxNarrowServes(8));
+    // Per-side verdict isolation: MLX side (0) and Cooler engine side (1) latch independently and reset together.
+    qsa_score_nax_narrow_override = null;
+    qsaScoreFusedProbeReset();
+    defer qsaScoreFusedProbeReset();
+    qsa_score_nax_narrow_trial.set(0, false);
+    try testing.expect(!qsa_score_nax_narrow_trial.kept(0));
+    try testing.expect(!qsa_score_nax_narrow_trial.tried(1));
+    qsa_score_nax_narrow_trial.set(1, true);
+    try testing.expect(qsa_score_nax_narrow_trial.kept(1) and !qsa_score_nax_narrow_trial.kept(0));
+    qsaScoreFusedProbeReset();
+    try testing.expect(!qsa_score_nax_narrow_trial.tried(0) and !qsa_score_nax_narrow_trial.tried(1));
+    qsa_score_nax_narrow_override = true;
+
+    try mlx.requireGpu();
+    if (!qsaScoreTf32Enabled()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const saved_override = qsa_score_fused_override;
+    const saved_arm = qsa_score_simd_arm_override;
+    const saved_nax_kernel = qsa_score_kernel_cached;
+    defer {
+        qsa_score_fused_override = saved_override;
+        qsa_score_simd_arm_override = saved_arm;
+        qsa_score_kernel_cached = saved_nax_kernel;
+    }
+    qsa_score_fused_override = true;
+    qsa_score_simd_arm_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0x9A7E_0165);
+    const rnd = prng.random();
+    const tol: f32 = 1e-4;
+    for ([_]c_int{ 128, 256 }) |hd| {
+        const pool = try attn256RandBf16(rnd, &[_]c_int{ 1, 131, hd }, s);
+        defer _ = mlx.mlx_array_free(pool);
+        try mlx.check(mlx.mlx_array_eval(pool));
+        const builds_before = qsaScoreKernelBuilds();
+        for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+            const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, rows, hd }, s);
+            defer _ = mlx.mlx_array_free(q);
+            // Narrow dispatch must equal the pure-SIMD warp arm bit-exactly (same kernel, same cfg key)...
+            const narrow = try qsaScoreFusedDispatch(s, q, pool);
+            defer _ = mlx.mlx_array_free(narrow);
+            const warp = try qsaScoreSimdDispatchWithArm(s, q, pool, .warp);
+            defer _ = mlx.mlx_array_free(warp);
+            try mlx.check(mlx.mlx_array_eval(narrow));
+            try mlx.check(mlx.mlx_array_eval(warp));
+            try testing.expect(qsaProbeBitEqual(s, narrow, warp));
+            // ...and stay within the SIMD probe tolerance of the composed tf32 reference sheet.
+            const k32t = try qsaScoreK32tFromPooled(s, pool);
+            defer _ = mlx.mlx_array_free(k32t);
+            const composed = try qsaScoreSheetComposed(s, q, k32t);
+            defer _ = mlx.mlx_array_free(composed);
+            try mlx.check(mlx.mlx_array_eval(composed));
+            const diff = qsaProbeMaxAbsDiff(s, narrow, composed) orelse return error.ProbeFailed;
+            try testing.expect(diff <= tol);
+        }
+        // Routing S=1..4 through the narrow arm never builds the wide NAX score kernel.
+        try testing.expectEqual(builds_before, qsaScoreKernelBuilds());
+    }
 }
 
 test "qsa score simd: arm policy, probe pass, and mismatch latch under forceMatrix(false)" {

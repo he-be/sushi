@@ -19,7 +19,7 @@ const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const Arr = mlx.mlx_array;
 
 /// Maximum concurrent request slots in MTP/verify-only fixed rings when decoupling them from the
-/// 32-row joined decode/verify ceiling; explicit `max_concurrent > 16` still scales per-slot rings to match.
+/// 64-row joined decode/verify ceiling; explicit `max_concurrent > 16` still scales per-slot rings to match.
 pub const max_mtp_joined_slots: usize = 16;
 
 pub const ids_slots = 16;
@@ -77,7 +77,8 @@ pub const Plans = struct {
     hidden_turn: usize = 0,
     hidden_all_fixed: [hidden_all_slots]?Arr = @splat(null),
     hidden_all_turn: usize = 0,
-    wide_hidden_all_fixed: ?Arr = null,
+    wide_hidden_all_fixed: [2]?Arr = @splat(null),
+    wide_hidden_all_turn: u1 = 0,
     capture_layers_fixed: [capture_layers_slots]?Arr = @splat(null),
     capture_layers_turn: usize = 0,
     stream_fixed: [4]?Arr = @splat(null),
@@ -131,7 +132,7 @@ pub const Plans = struct {
         fixed_ring.freeSlice(&p.verify_logits_fixed);
         fixed_ring.freeSlice(&p.hidden_fixed);
         fixed_ring.freeSlice(&p.hidden_all_fixed);
-        fixed_ring.freeOne(&p.wide_hidden_all_fixed);
+        fixed_ring.freeSlice(&p.wide_hidden_all_fixed);
         fixed_ring.freeSlice(&p.capture_layers_fixed);
         fixed_ring.freeSlice(&p.stream_fixed);
         fixed_ring.freeSlice(&p.verify_joined_fixed);
@@ -165,7 +166,8 @@ pub const Plans = struct {
         hidden_turn: usize,
         hidden_all_fixed: [hidden_all_slots]?Arr,
         hidden_all_turn: usize,
-        wide_hidden_all_fixed: ?Arr,
+        wide_hidden_all_fixed: [2]?Arr,
+        wide_hidden_all_turn: u1,
         capture_layers_fixed: [capture_layers_slots]?Arr,
         capture_layers_turn: usize,
         stream_fixed: [4]?Arr,
@@ -218,6 +220,7 @@ pub const Plans = struct {
             .hidden_all_fixed = p.hidden_all_fixed,
             .hidden_all_turn = p.hidden_all_turn,
             .wide_hidden_all_fixed = p.wide_hidden_all_fixed,
+            .wide_hidden_all_turn = p.wide_hidden_all_turn,
             .capture_layers_fixed = p.capture_layers_fixed,
             .capture_layers_turn = p.capture_layers_turn,
             .stream_fixed = p.stream_fixed,
@@ -264,7 +267,8 @@ pub const Plans = struct {
         p.hidden_turn = 0;
         p.hidden_all_fixed = @splat(null);
         p.hidden_all_turn = 0;
-        p.wide_hidden_all_fixed = null;
+        p.wide_hidden_all_fixed = @splat(null);
+        p.wide_hidden_all_turn = 0;
         p.capture_layers_fixed = @splat(null);
         p.capture_layers_turn = 0;
         p.stream_fixed = @splat(null);
@@ -317,6 +321,7 @@ pub const Plans = struct {
         p.hidden_all_fixed = snap.hidden_all_fixed;
         p.hidden_all_turn = snap.hidden_all_turn;
         p.wide_hidden_all_fixed = snap.wide_hidden_all_fixed;
+        p.wide_hidden_all_turn = snap.wide_hidden_all_turn;
         p.capture_layers_fixed = snap.capture_layers_fixed;
         p.capture_layers_turn = snap.capture_layers_turn;
         p.stream_fixed = snap.stream_fixed;
@@ -390,7 +395,7 @@ pub const Plans = struct {
         // Ungrouped multi-slot verify (`forwardRowAxisVerify` when `verifyRowsGrouped == false`, e.g. streamed
         // BF16/STQ during `warmupSpecVerify` or live planner ticks) and grouped fallback both hold up to N verify
         // logits banks simultaneously (+2 for double-buffering / in-flight penalty shift). Decouple MTP/verify-only
-        // slot counts from the 32-row joined decode ceiling (`max_mtp_joined_slots = 16`) unless `max_concurrent`
+        // slot counts from the 64-row joined decode ceiling (`max_mtp_joined_slots = 16`) unless `max_concurrent`
         // explicitly exceeds 16.
         const mtp_joined: usize = @min(p.joined, max_mtp_joined_slots);
         const v_slots: usize = if (p.has_mtp)
@@ -431,10 +436,10 @@ pub const Plans = struct {
         try fixed_ring.ensureSlice(&p.capture_layers_fixed, cap_rows * hc_hidden, .bfloat16, s);
         try fixed_ring.ensureSlice(&p.stream_fixed, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
-            try fixed_ring.ensureCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
+            try fixed_ring.ensureSlice(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
-            const joined_verify_rows: c_int = @min(qwen4_common.JOIN_LMHEAD_MAX_ROWS, @max(@as(c_int, @intCast(p.joined)), verify_max));
+            const joined_verify_rows: c_int = @min(qwen4_common.joinedMaxRows(s), @max(@as(c_int, @intCast(p.joined)), verify_max));
             try fixed_ring.ensureSlice(&p.verify_joined_fixed, joined_verify_rows * vocab, .bfloat16, s);
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
@@ -592,7 +597,7 @@ fn keepInFixedMatrix(
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
     const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
     const dt = mlx.mlx_array_dtype(arr.*);
-    const sealed = core.poolGate() != .open;
+    const sealed = core.poolGate() != .open or plan.arenaActive();
     const start_row = preferred_row % MAX_BATCH_ROWS;
 
     // Pass 1: reuse any sole pre-allocated slot across all rows (starting at `preferred_row` so
@@ -611,7 +616,10 @@ fn keepInFixedMatrix(
             if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
                 turns[ri] = @intCast((ci + 1) % cols);
                 const cur_cap = @max(mlx.getShape(b)[0], @max(@as(c_int, 1), n));
-                const fixed = try fixed_ring.storeFixed(&rows[ri][ci], arr.*, cur_cap, s);
+                const fixed = fixed_ring.storeFixed(&rows[ri][ci], arr.*, cur_cap, s) catch |e| switch (e) {
+                    error.FixedBlocksHeld => return error.Qwen4FixedBlocksHeld,
+                    else => return e,
+                };
                 _ = mlx.mlx_array_free(arr.*);
                 arr.* = fixed;
                 return;
@@ -619,9 +627,9 @@ fn keepInFixedMatrix(
         }
     }
 
-    // Pass 2: under an open pool only (dry probes / unsealed tests), populate the first `null`
-    // slot starting at `preferred_row`. Sealed pools strictly refuse `null` slots.
-    if (core.poolGate() == .open) {
+    // Pass 2: under an open pool outside any active arena (dry probes / unsealed tests), populate the
+    // first `null` slot starting at `preferred_row`. Sealed pools and active arenas strictly refuse `null` slots.
+    if (core.poolGate() == .open and !plan.arenaActive()) {
         for (0..MAX_BATCH_ROWS) |row_off| {
             const ri = (start_row + row_off) % MAX_BATCH_ROWS;
             const first: usize = @as(usize, turns[ri]) % cols;
@@ -629,7 +637,10 @@ fn keepInFixedMatrix(
                 const ci = (first + col_off) % cols;
                 if (rows[ri][ci] == null) {
                     turns[ri] = @intCast((ci + 1) % cols);
-                    const fixed = try fixed_ring.storeFixed(&rows[ri][ci], arr.*, @max(@as(c_int, 1), n), s);
+                    const fixed = fixed_ring.storeFixed(&rows[ri][ci], arr.*, @max(@as(c_int, 1), n), s) catch |e| switch (e) {
+                        error.FixedBlocksHeld => return error.Qwen4FixedBlocksHeld,
+                        else => return e,
+                    };
                     _ = mlx.mlx_array_free(arr.*);
                     arr.* = fixed;
                     return;
@@ -661,7 +672,10 @@ pub fn keepMtpLogits(p: *Plans, preferred_row: usize, arr: *Arr, s: mlx.mlx_stre
 
 /// Copies a live transient tensor into a single pre-allocated fixed ring slot so it outlives `endWide`.
 pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
-    return fixed_ring.keepOne(slot, arr, min_cap, s);
+    return fixed_ring.keepOne(slot, arr, min_cap, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => error.Qwen4FixedBlocksHeld,
+        else => e,
+    };
 }
 
 /// Retains a `ctx.capture_layers` slice (DFlash / tap / `cl.input`) into `p.capture_layers_fixed`
@@ -686,12 +700,18 @@ pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {
         break :blk mlx.mlx_array_dtype(b) == dt and bsh.len == 2 and bsh[1] == 1 and bsh[0] >= n;
     } else false;
     if (!fits) {
-        if (core.poolGate() != .open) return error.Qwen4FixedBlocksHeld;
+        if (core.poolGate() != .open or plan.arenaActive()) return error.Qwen4FixedBlocksHeld;
         const wide = core.widePhase();
         defer wide.end();
-        try fixed_ring.ensureCap(slot, n, dt, s);
+        fixed_ring.ensureCap(slot, n, dt, s) catch |e| switch (e) {
+            error.FixedBlocksHeld => return error.Qwen4FixedBlocksHeld,
+            else => return e,
+        };
     }
-    const kept = try fixed_ring.storeFixed(slot, arr.*, 1, s);
+    const kept = fixed_ring.storeFixed(slot, arr.*, 1, s) catch |e| switch (e) {
+        error.FixedBlocksHeld => return error.Qwen4FixedBlocksHeld,
+        else => return e,
+    };
     _ = mlx.mlx_array_free(arr.*);
     arr.* = kept;
 }
@@ -733,7 +753,7 @@ pub fn keepShortlist(xfm: *Trunk, sl: *mtp_mod.Shortlist) !void {
     const n = p.shortlist_idx_fixed.len;
     const first = p.shortlist_turn % n;
     var chosen: ?usize = null;
-    const open = core.poolGate() == .open;
+    const open = core.poolGate() == .open and !plan.arenaActive();
     for (0..n) |off| {
         const idx = (first + off) % n;
         const idx_ok = if (p.shortlist_idx_fixed[idx]) |b| (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) else open;
@@ -747,10 +767,10 @@ pub fn keepShortlist(xfm: *Trunk, sl: *mtp_mod.Shortlist) !void {
     p.shortlist_turn = (idx_slot + 1) % n;
     if (sl.cands.ctx != null and mlx.engine.isOurs(sl.cands)) {
         const cap = if (p.shortlist_idx_fixed[idx_slot]) |b| mlx.getShape(b)[0] else @as(c_int, @intCast(mlx.mlx_array_size(sl.cands)));
-        try fixed_ring.keepOne(&p.shortlist_idx_fixed[idx_slot], &sl.cands, cap, s);
+        try keepInFixedOne(&p.shortlist_idx_fixed[idx_slot], &sl.cands, cap, s);
     }
     if (sl.exact.ctx != null and mlx.engine.isOurs(sl.exact)) {
         const cap = if (p.shortlist_lp_fixed[idx_slot]) |b| mlx.getShape(b)[0] else @as(c_int, @intCast(mlx.mlx_array_size(sl.exact)));
-        try fixed_ring.keepOne(&p.shortlist_lp_fixed[idx_slot], &sl.exact, cap, s);
+        try keepInFixedOne(&p.shortlist_lp_fixed[idx_slot], &sl.exact, cap, s);
     }
 }

@@ -87,6 +87,39 @@ fn tagOfSlot(slot: *const Slot) ?Tag {
     return tagOfConfig(slot.model.config);
 }
 
+/// Whether `slot`'s queued prompt may join a packed multi-prompt prefill group (the arch's own eligibility,
+/// `packedPrefillEligible`); false for archs that declare none. Read by the inference loop's group formation.
+pub fn packedPrefillEligible(slot: *const Slot) bool {
+    const tag = tagOfSlot(slot) orelse return false;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "packedPrefillEligible")) S(t).packedPrefillEligible(slot) else false,
+    };
+}
+
+/// Maximum total tokens one packed prefill group may pack for `xfm` without exceeding Cooler's wide arena / ids cap.
+pub fn packedMaxTokens(xfm: *const Trunk) usize {
+    const tag = tagOfModel(xfm) orelse return 0;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "packedMaxTokens")) S(t).packedMaxTokens(xfm) else 0,
+    };
+}
+
+/// Packed multi-prompt prefill dispatch routed through the model's arch.
+pub fn forwardPrefillRows(
+    xfm: *Trunk,
+    token_rows: []const mlx.mlx_array,
+    ctxs: []const *ForwardCtx,
+    rows: []const *@import("../model_handle.zig").PrefilledRow,
+) !void {
+    const tag = tagOfModel(xfm) orelse return error.PackedPrefillUnsupported;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "forwardPrefillRows"))
+            S(t).forwardPrefillRows(xfm, token_rows, ctxs, rows)
+        else
+            error.PackedPrefillUnsupported,
+    };
+}
+
 fn tagOfModel(xfm: *const Trunk) ?Tag {
     return tagOfConfig(&xfm.config);
 }
@@ -117,7 +150,7 @@ pub const RowCapOverride = struct {
 };
 
 /// Hardware ceiling on joined decode rows:
-/// 32 with matrix units (NAX), 16 without (SIMD `simdgroup_matrix<half,8,8>`).
+/// 64 with matrix units (NAX; EXL3 chunks 17..64 over its 16-row BF16 / 32-row INT8 arms), 16 without (SIMD).
 pub fn hwJoinedRowsMax() usize {
     return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
@@ -768,7 +801,7 @@ const known_hooks = [_][]const u8{
     "prepareCommit",      "publishLive",          "commitOwn",                       "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
     "writeThrough",       "nativeDflashArmed",    "thoughtGrid",                     "armThoughtPoint",           "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
     "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label",           "rows_company_min",          "joined_rows_min",      "parkState",        "parkedBesideLive",         "restorePause",
-    "restoreResume",      "allowsHostedNarrow",   "single_request_streamed_one_row",
+    "restoreResume",      "allowsHostedNarrow",   "single_request_streamed_one_row", "packedPrefillEligible", "packedMaxTokens", "forwardPrefillRows",
 };
 
 fn isHook(comptime name: []const u8) bool {
@@ -1038,7 +1071,7 @@ test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
     }
     const scope = exl3.device.forceMatrix(true);
     defer scope.end();
-    try std.testing.expectEqual(@as(usize, 32), hwJoinedRowsMax());
+    try std.testing.expectEqual(@as(usize, 64), hwJoinedRowsMax());
 }
 
 test "row-width policy: streamedRowsCap bounds streamed caches across edge cases" {

@@ -263,6 +263,12 @@ pub const SoloPolicy = struct {
         return self.gate.next();
     }
 
+    /// True when verify row scaling is streamed/expensive (default `prior_step = 9 ms`) rather than a
+    /// fast resident/TP load (`soloCostPriors` sets `prior <= 2.5 ms`).
+    inline fn isStreamedCost(self: *const SoloPolicy) bool {
+        return self.cost.prior >= 5.0;
+    }
+
     pub fn draftLimit(self: *const SoloPolicy) ?u32 {
         if (self.range.min_rows != 1) return null;
         const max_d: u32 = self.range.max_rows -| 1;
@@ -271,9 +277,9 @@ pub const SoloPolicy = struct {
             const r = @min(self.draft_rung, top);
             return if (r >= top) null else draft_ladder[r];
         }
-        // Only clamp a default-width block when drafting is a sizable share of a plain step; fast
-        // resident/TP drafters save negligible time while trapping verify width at <= 3 rows.
-        return if (self.low_stages == 3 and self.cost.draft_ms >= 0.20 * self.cost.plain_ms) short_drafts else null;
+        // Only skip short_drafts clamping on fast resident/TP drafters (`prior < 5 ms`) where
+        // extra verify rows and draft stages are cheap; streamed loads pay real draft + SSD-miss row cost.
+        return if (self.low_stages == 3 and (self.isStreamedCost() or self.cost.draft_ms >= 0.20 * self.cost.plain_ms)) short_drafts else null;
     }
 
     pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
@@ -294,8 +300,9 @@ pub const SoloPolicy = struct {
     pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
+        const split_tail = !self.isStreamedCost();
         for (conf[0..n], p[0..n], 0..) |c, *o, k| {
-            const cal = if (k == 0) &self.calib else &self.calib_tail;
+            const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
             o.* = cal.probability(sigmoidF32(c));
         }
         const costs = self.cost.costs();
@@ -305,9 +312,10 @@ pub const SoloPolicy = struct {
 
     fn observeCalib(self: *SoloPolicy, p: []const f32, drafts: u32, accepted: u32) void {
         const m: usize = @min(@min(drafts, p.len), MAX_DRAFTS);
+        const split_tail = !self.isStreamedCost();
         for (0..m) |k| {
             if (k > accepted) break;
-            const cal = if (k == 0) &self.calib else &self.calib_tail;
+            const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
             cal.observe(p[k], k < accepted);
         }
     }
@@ -316,20 +324,22 @@ pub const SoloPolicy = struct {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
-        self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
+        const low_hit = if (self.isStreamedCost()) accepted < short_drafts else accepted == 0;
+        self.low_stages = if (low_hit) self.low_stages +| 1 else 0;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted);
         self.observeCalib(p[0..n], verified -| 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
         const round_ms: f32 = draft_ms + verify_ms;
-        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.plain_ms);
+        self.gate.observeRoundWithRef(round_ms, 1 + accepted, self.cost.streamed_backoff_ms orelse self.cost.plain_ms);
     }
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
-        self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
+        const low_hit = if (self.isStreamedCost()) accepted < short_drafts else accepted == 0;
+        self.low_stages = if (low_hit) self.low_stages +| 1 else 0;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted);
         if (verified > 1) self.observeCalib(p[0..n], verified - 1, accepted);
@@ -361,16 +371,21 @@ pub const SoloPolicy = struct {
         if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
     }
 
-    /// When a serial probe finishes above a stale `plain_ms` prior (e.g. long context), snap `plain_ms`
-    /// up to the probe mean and clear pre-probe `step_ms` inflation before subsequent verifies price it.
+    /// A stale baseline biases marginal verify cost in the opposite direction.
     fn syncPlainFromProbe(self: *SoloPolicy) void {
         const serial_f64 = self.gate.serial_ms orelse return;
         if (!std.math.isFinite(serial_f64) or serial_f64 <= 0) return;
-        const serial: f32 = @min(@as(f32, @floatCast(serial_f64)), self.cost.plain_ms * 8.0);
-        if (serial > self.cost.plain_ms) {
-            const jumped = serial > self.cost.plain_ms * 1.10;
-            self.cost.plain_ms = serial;
-            if (jumped) self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        const old = self.cost.plain_ms;
+        const serial = std.math.clamp(@as(f32, @floatCast(serial_f64)), old * 0.125, old * 8.0);
+        if (self.isStreamedCost()) {
+            const ref = self.cost.streamed_backoff_ms orelse old;
+            self.cost.streamed_backoff_ms = std.math.clamp(@as(f32, @floatCast(serial_f64)), ref, ref * 8.0);
+        }
+        self.cost.plain_ms = serial;
+        if (serial > old * 1.10) {
+            self.cost.step_ms = @min(self.cost.step_ms, self.cost.prior);
+        } else if (serial < old * 0.90) {
+            self.cost.step_ms = @max(self.cost.step_ms, self.cost.prior);
         }
     }
 

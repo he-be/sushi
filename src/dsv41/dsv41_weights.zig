@@ -15,6 +15,7 @@ const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
 const engram_core = @import("../engram.zig");
+const engram_store = @import("../engram_store.zig");
 const status = @import("../status.zig");
 const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
@@ -48,7 +49,7 @@ pub const SPAN: usize = cfg_mod.attn_span;
 /// is throughput-bound and keeps the matmul chains.
 pub const NARROW_ROWS: usize = @intCast(cfg_mod.narrow_rows);
 
-/// Maximum total rows in a joined decode/verify pass (`NAX_ROWS_MAX`, 32 on M5 NAX).
+/// Maximum total rows in a joined decode/verify pass (`NAX_ROWS_MAX`, 64 on M5 NAX).
 pub const JOINED_NARROW_ROWS: usize = @intCast(exl3.project_rows.NAX_ROWS_MAX);
 
 /// Tests: MLX's quantized matmul rounds its f32 inputs (about 5e-4 relative), so the tight f32 bar
@@ -362,6 +363,47 @@ fn pairNeedsF32Base(p: ?LoraPair) bool {
     return !lp.zero and lp.scale != 0.0 and lp.round == .trainer;
 }
 
+const PairTile = struct { lo: usize, hi: usize, skip: usize = 0 };
+
+/// Each pair prepare requires 17..32 rows. At 33 rows borrow one row
+/// from the first tile and discard its duplicate before SwiGLU.
+pub fn sharedPairTiles(rows: usize) [2]PairTile {
+    std.debug.assert(rows > exl3.project_rows.ROW32_I8_MAX and rows <= JOINED_NARROW_ROWS);
+    const mid = (rows + 1) / 2;
+    const min_rows: usize = exl3.project_rows.ROWS_NAX_BF16_MAX + 1;
+    const start = @min(mid, rows - min_rows);
+    return .{ .{ .lo = 0, .hi = mid }, .{ .lo = start, .hi = rows, .skip = mid - start } };
+}
+
+fn sharedPairTile(sc: *Scope, h: A, a: Stq, b: Stq, mode: exl3.project_rows.Mode) !?[2]A {
+    const raw = try exl3.linear.linearPairSharedI8(sc.s, h, a.p, b.p, a.dec, b.dec, .{ .rows = mode }) orelse return null;
+    const gate = sc.keep(raw[0]) catch |err| {
+        _ = mlx.mlx_array_free(raw[1]);
+        return err;
+    };
+    return .{ gate, try sc.keep(raw[1]) };
+}
+
+fn sharedPairI8(sc: *Scope, h: A, a: Stq, b: Stq, mode: exl3.project_rows.Mode) !?[2]A {
+    const rows = dim(h, 0);
+    if (rows <= exl3.project_rows.ROW32_I8_MAX) return sharedPairTile(sc, h, a, b, mode);
+    if (!mode.i8_row32 or rows > JOINED_NARROW_ROWS or exl3.project_rows.dyn_rows) return null;
+    var tmp = sc.child();
+    defer tmp.deinit();
+    var parts: [2][2]A = undefined;
+    for (sharedPairTiles(rows), &parts) |tile, *part| {
+        const x = try tmp.slice(h, 0, tile.lo, tile.hi);
+        part.* = try sharedPairTile(&tmp, x, a, b, mode) orelse return null;
+        if (tile.skip != 0) {
+            for (part) |*y| y.* = try tmp.slice(y.*, 0, tile.skip, tile.hi - tile.lo);
+        }
+    }
+    return .{
+        try sc.concat(&.{ parts[0][0], parts[1][0] }, 0),
+        try sc.concat(&.{ parts[0][1], parts[1][1] }, 0),
+    };
+}
+
 /// Projects `h` through `ly.shared[0]` (gate) and `ly.shared[1]` (up), returning each in `.float32` when its
 /// LoRA uses `.trainer` rounding and in `dtype(h)` otherwise. Uses the non-destructive stacked `ly.shared_gu`
 /// bank in one STQ launch at decode widths (`rows <= rowsMax(sc.rows)`).
@@ -383,13 +425,8 @@ fn sharedGateUpBase(sc: *Scope, ly: *const Layer, h: A, p0: ?LoraPair, p1: ?Lora
     if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
         var rmode = sc.rows;
         if (f0 or f1) rmode.out_f32 = true;
-        if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = rmode })) |raw| {
-            var outs: [2]A = .{ none, none };
-            outs[0] = sc.keep(raw[0]) catch |e| {
-                _ = mlx.mlx_array_free(raw[1]);
-                return e;
-            };
-            outs[1] = try sc.keep(raw[1]);
+        if (try sharedPairI8(sc, h, q0, q1, rmode)) |pair| {
+            var outs = pair;
             if ((f0 or f1) and !f0) outs[0] = try sc.astype(outs[0], dt);
             if ((f0 or f1) and !f1) outs[1] = try sc.astype(outs[1], dt);
             return outs;
@@ -424,12 +461,8 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         var pair: [2]A = .{ none, none };
         var shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
         if (!shared) if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
-            if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = sc.rows })) |raw| {
-                pair[0] = sc.keep(raw[0]) catch |e| {
-                    _ = mlx.mlx_array_free(raw[1]);
-                    return e;
-                };
-                pair[1] = try sc.keep(raw[1]);
+            if (try sharedPairI8(sc, h, q0, q1, sc.rows)) |raw| {
+                pair = raw;
                 shared = true;
             }
         };
@@ -2606,24 +2639,54 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
         const rows = @min(plan.cache_rows_per_table, e.rows[i]);
         const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, cache_sdim);
-        if (rc_bytes > 0) {
-            table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, cache_sdim);
-            row_cache_bytes +|= rc_bytes;
-        }
+        table.row_cache_gpa = lc.gpa;
+        table.row_cache_cap_rows = rows;
+        table.cache_sdim = cache_sdim;
+        table.had_cache = rc_bytes > 0;
         table.pool = engram_pool;
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
-    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, F_NOCACHE=1, threads={d})\n", .{
+    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating,
+    // and so `status.getAvailableMemBytes()` reflects post-load resident memory before the page-cache headroom gate.
+    if (lc.init_batch) |batch| try batch.flush();
+    // Headroom-gated OS page-cache + zero-syscall read-only mmap arm (mirroring Qwen4 #849/#855):
+    // activate ONLY when post-load headroom fits the sum of ALL Engram tables plus WARM_HEADROOM_BYTES
+    // (32 GiB), keeping 256 GB full-resident DS4.1 safely on F_NOCACHE=1 + RowCache.
+    var total_engram_bytes: u64 = 0;
+    for (engrams[0..opened]) |*eg| total_engram_bytes +|= eg.table.tableBytes();
+    const avail_for_engram = @min(status.getAvailableMemBytes(), lc.engram_headroom_bytes orelse status.getTotalMemBytes());
+    const use_page_cache = total_engram_bytes > 0 and engram_store.pageCacheEligible(avail_for_engram, total_engram_bytes);
+    var mapped_tables: usize = 0;
+    for (engrams[0..opened]) |*eg| {
+        if (use_page_cache and eg.table.fd >= 0) {
+            engram_store.setFdNoCache(eg.table.fd, false);
+            eg.table.page_cache = true;
+            eg.table.enableMappedArm(lc.gpa);
+            if (eg.table.isMapped()) {
+                mapped_tables += 1;
+                eg.table.startWarm();
+                continue;
+            }
+            eg.table.disablePageCache();
+        }
+        if (eg.table.had_cache and eg.table.cache == null) {
+            const rc_bytes = engram.RowCache.bytesFor(eg.table.row_cache_cap_rows, e.head_dim, eg.table.cache_sdim);
+            if (rc_bytes > 0) {
+                eg.table.cache = try engram.RowCache.create(lc.gpa, eg.table.row_cache_cap_rows, e.head_dim, eg.table.cache_sdim);
+                row_cache_bytes +|= rc_bytes;
+            }
+        }
+    }
+    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, io={s}, threads={d})\n", .{
         e.n,
-        plan.cache_rows_per_table,
+        if (mapped_tables == e.n and e.n > 0) @as(u32, 0) else plan.cache_rows_per_table,
         @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
         if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
+        if (mapped_tables == e.n and e.n > 0) "mmap+page_cache" else if (mapped_tables > 0) "partial-mmap" else "F_NOCACHE=1",
         engram_core.maxParThreads(),
     });
-    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
-    if (lc.init_batch) |batch| try batch.flush();
     lc.token_map.* = token_map;
     lc.hash.* = hash;
     lc.engram_pool.* = engram_pool;
@@ -2631,7 +2694,10 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
 }
 
 pub fn closeEngram(e: *EngramLayer) void {
-    if (e.table.cache) |c| c.destroy();
+    if (e.table.cache) |c| {
+        c.destroy();
+        e.table.cache = null;
+    }
     e.table.close();
 }
 

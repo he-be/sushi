@@ -5,7 +5,12 @@
 //!   and inter-segment output barriers.
 //! - Batched in-place KV window ring writer (`kvRowRingBatchInPlace`) collapsing up to 8 requests'
 //!   `kvRowRingInPlace` launches into a single Cooler `launchInPlace` dispatch with full per-ring
-//!   CoW/alias/dependency tracking.
+//!   CoW/alias/dependency tracking (chunked ceil(n/8) for n>8, so B=32/64 slots stay one booking per
+//!   8-ring chunk with full upfront validation).
+//!
+//! Unpacked split-K NAX joins two to four segments with a common partition
+//! into one split and one merge. The indexer still produces per-slot picks.
+//! Up to 64 rows share one destination across MS4 chunks and fallback spans.
 //!
 //! Leaf helper below `dsv41_mla.zig`: imports only `dsv41_kernels.zig`, `dsv41_qat.zig`,
 //! `dsv41_scope.zig`, `metal_def.zig`, `nax_gate.zig`, and `mlx.zig`.
@@ -65,6 +70,36 @@ pub const ATTN_MERGE_SPAN_SOURCE: [:0]const u8 = replaceExact(
     "*(device metal::vec<OT, 2>*)(out + dsv41_head_at(i, h, H, meta[1], OG) * D + c0) = metal::vec<OT, 2>(OT(v0), OT(v1));",
     "*(device metal::vec<OT, 2>*)(out + dsv41_head_at(meta[7] + i, h, H, meta[1], OG) * D + c0) = metal::vec<OT, 2>(OT(v0), OT(v1));",
 );
+
+// Q and all three partials use the joined row l. Only the pick list is
+// indexed by the slot-local row. Each cache is a separate buffer binding.
+pub const ATTN_SPLIT_NAX_MS4_SOURCE = blk: {
+    const joined = replaceExact(kernels.ATTN_SPLIT_NAX_SOURCE, "const int p0 = meta[0],",
+        \\const auto meta = rows + l * 9;
+        \\const int stream = meta[7] & 3;
+        \\const auto ring = stream == 0 ? ring0 : stream == 1 ? ring1 : stream == 2 ? ring2 : ring3;
+        \\const auto comp = stream == 0 ? comp0 : stream == 1 ? comp1 : stream == 2 ? comp2 : comp3;
+        \\const auto topk = stream == 0 ? topk0 : stream == 1 ? topk1 : stream == 2 ? topk2 : topk3;
+        \\const int p0 = meta[0] - l,
+    );
+    const picks = replaceExact(joined, "topk[size_t(l) * K + t - nw]", "pick_row[t - nw]");
+    // Flatten only the tile loop so the NAX helpers inline and AIR can scalarize
+    // the address-taken Q, KV, score, probability and output fragments.
+    const tiles = replaceExact(picks, "for (int t0 = t_lo;",
+        \\const auto pick_row = topk + size_t(meta[8]) * K;
+        \\auto run_tiles = [&]() __attribute__((flatten, always_inline)) {
+        \\for (int t0 = t_lo;
+    );
+    break :blk replaceExact(tiles, "if (sub == 0) {",
+        \\};
+        \\run_tiles();
+        \\if (sub == 0) {
+    );
+};
+
+pub fn mergeMs4Source(comptime source: [:0]const u8) [:0]const u8 {
+    return replaceExact(replaceExact(source, "meta[0] + i", "meta[i * 9]"), "meta[7] + i", "(meta[7] >> 2) + i");
+}
 
 pub const ATTN_DEC_NAX_SPAN_SOURCE: [:0]const u8 = replaceExact(
     kernels.ATTN_DEC_NAX_SOURCE,
@@ -574,12 +609,14 @@ pub const KV_ROW_RING_IP_BATCH_SOURCE: [:0]const u8 = replaceExact(kernels.KV_RO
 var attn_split_def = Def{ .name = "dsv41_attn_split", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_SOURCE };
 var attn_split_packed_def = Def{ .name = "dsv41_attn_split_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_PACKED_SOURCE, .header = qat_mod.PACK_HEADER };
 var attn_split_nax_def = Def{ .name = "dsv41_attn_split_nax", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_SOURCE, .header = kernels.ATTN_NAX_HEADER };
+var attn_split_nax_ms4_def = Def{ .name = "dsv41_attn_split_nax_ms4", .ins = &.{ "q", "ring0", "comp0", "topk0", "ring1", "comp1", "topk1", "ring2", "comp2", "topk2", "ring3", "comp3", "topk3", "rows", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_NAX_MS4_SOURCE, .header = kernels.ATTN_NAX_HEADER };
 var attn_split_nax_packed_def = Def{ .name = "dsv41_attn_split_nax_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_PACKED_SOURCE, .header = kernels.ATTN_NAX_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
 
 // Strided-destination output defs registered in `src/dsv41/metallib.zig`.
 var attn_dec_span_def = Def{ .name = "dsv41_attn_decode_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
 var attn_dec_packed_span_def = Def{ .name = "dsv41_attn_decode_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_PACKED_SPAN_SOURCE, .header = kernels.HEADS_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
 var attn_merge_span_def = Def{ .name = "dsv41_attn_merge_span", .ins = &.{ "pacc", "pm", "pl", "sink", "meta", "freqs" }, .outs = &.{"out"}, .source = ATTN_MERGE_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
+var attn_merge_span_ms4_def = Def{ .name = "dsv41_attn_merge_span_ms4", .ins = &.{ "pacc", "pm", "pl", "sink", "meta", "freqs" }, .outs = &.{"out"}, .source = mergeMs4Source(ATTN_MERGE_SPAN_SOURCE), .header = kernels.HEADS_HEADER };
 var attn_dec_nax_span_def = Def{ .name = "dsv41_attn_dec_nax_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SPAN_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER };
 var attn_dec_nax_packed_span_def = Def{ .name = "dsv41_attn_dec_nax_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_PACKED_SPAN_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
 var attn_dec_nax_span_mq_def = Def{ .name = "dsv41_attn_dec_nax_span_mq", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SPAN_MQ_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER };
@@ -630,7 +667,7 @@ pub const SpanDst = struct {
 pub const SOLO_SPLIT_ROWS_MAX: usize = 6;
 /// Target concurrent threadgroups across all joined segments (saturates 64-core Apple Silicon GPUs
 /// without over-splitting and writing redundant `f32` `pacc` partials).
-pub const TARGET_CONCURRENT_TGS: usize = 64;
+pub const TARGET_CONCURRENT_TGS = mla_plan.TARGET_CONCURRENT_TGS;
 /// Very-long KV threshold (`>= 16k` attended keys/row) where high-concurrency joined batches retain
 /// 2-way split-K to halve per-threadgroup sequential scan latency.
 pub const LONG_KV_SPLIT_MIN_LEN: usize = 16_384;
@@ -664,6 +701,148 @@ pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, use_nax: b
 fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, total_rows: usize, heads: usize, use_nax: bool) usize {
     const k_len = a.window + if (a.ratio > 0) @min(K, (a.p0 + r + 1) / a.ratio) else K;
     return effectiveSplits(k_len, total_rows, heads, use_nax);
+}
+
+pub const SpanSlot = struct { args: kernels.DecodeArgs, first: usize };
+const mla_plan = @import("dsv41_mla_plan.zig");
+const BatchPlan = mla_plan.BatchPlan;
+const batchSplits = mla_plan.batchSplits;
+pub const max_batch_rows = mla_plan.max_batch_rows;
+pub const max_joined_rows = mla_plan.max_joined_rows;
+
+/// Same layer, disjoint views of q. MS4 partitions each row's own causal
+/// range using a shared split count, which can change the reduction order.
+pub fn decodeBatch(sc: *Scope, q: A, slots: []const SpanSlot) !A {
+    const shape = mlx.shapeOf(q, 3) catch return error.TensorShape;
+    const L: usize = @intCast(shape[0]);
+    if (slots.len < 2 or slots.len > L or L > max_joined_rows) return error.TensorShape;
+    var plan: BatchPlan = .{};
+    for (slots, 0..) |slot, i| {
+        const a = slot.args;
+        const query = mlx.shapeOf(a.q, 3) catch return error.TensorShape;
+        if (query[1] != shape[1] or query[2] != shape[2] or a.groups != slots[0].args.groups or a.out_dt != slots[0].args.out_dt) return error.TensorShape;
+        var pick_rows: ?usize = null;
+        if (a.topk.ctx != null) {
+            const picks = mlx.shapeOf(a.topk, 2) catch return error.TensorShape;
+            if (picks[1] > 0) {
+                if (a.comp.ctx == null) return error.TensorShape;
+                pick_rows = @intCast(picks[0]);
+            }
+        }
+        try plan.add(i, slot.first, @intCast(query[0]), L, pick_rows);
+    }
+    try plan.validate(slots.len, L);
+    // Preserve the original cache bindings and skip repacking a single dispatch.
+    if (slots.len <= 4 and L <= max_batch_rows)
+        return decodeChunk(sc, q, slots, L, .{ .into = sc_mod.none, .first = 0, .rows = L });
+
+    var into = sc_mod.none;
+    var first: usize = 0;
+    while (first < L) {
+        const end = plan.end(first, L);
+        var chunk: [4]SpanSlot = undefined;
+        var count: usize = 0;
+        var row = first;
+        while (row < end) : (row += plan.widths[row]) {
+            chunk[count] = slots[plan.index[row]];
+            count += 1;
+        }
+        const dst: SpanDst = .{ .into = into, .first = first, .rows = L };
+        into = if (count == 1) try attnDecodeSpan(sc, chunk[0].args, dst) else try decodeChunk(sc, q, chunk[0..count], end - first, dst);
+        first = end;
+    }
+    return into;
+}
+
+fn decodeChunk(sc: *Scope, q: A, slots: []const SpanSlot, L: usize, dst: SpanDst) !A {
+    const H = dim(q, 1);
+    const D = dim(q, 2);
+    var max_splits: usize = 1;
+    // Apply the four-slot occupancy cap once, after collecting uncapped requests.
+    const sizing_rows = if (slots.len == 4) 1 else L;
+    const ref = slots[0].args;
+    const compatible = blk: {
+        if (!kernels.attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(q), mlx.mlx_array_dtype(ref.ring), false, 0)) break :blk false;
+        for (slots) |slot| {
+            const a = slot.args;
+            if (!a.nax or a.mixes != null or a.comp_scales.ctx != null) break :blk false;
+            if (mlx.mlx_array_dtype(a.q) != .bfloat16 or mlx.mlx_array_dtype(a.ring) != .bfloat16) break :blk false;
+            if (a.window == 0) break :blk false;
+            if (a.groups != ref.groups or a.rd != ref.rd or a.qat_fp8 != ref.qat_fp8 or a.out_dt != ref.out_dt or a.scale != ref.scale or a.sink.ctx != ref.sink.ctx) break :blk false;
+            if (a.rd > 0 and a.freqs.ctx != ref.freqs.ctx) break :blk false;
+            const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
+            if (a.apart and dim(a.q, 0) > 1 and a.ratio > 0 and K > 0) break :blk false;
+            for (0..dim(a.q, 0)) |r| {
+                max_splits = @max(max_splits, rowSplits(a, K, r, sizing_rows, H, true));
+            }
+        }
+        break :blk true;
+    };
+    if (compatible and max_splits > 1) {
+        const splits = batchSplits(max_splits, slots.len, L, H);
+        const queries = if (L == dst.rows) q else try sc.slice(q, 0, dst.first, dst.first + L);
+        const out = try launchBatch(sc, queries, slots, splits, dst);
+        for (slots) |slot| {
+            if (slot.args.groups > 0) if (slot.args.grouped) |g| {
+                g.* = true;
+            };
+        }
+        return out;
+    }
+    var into = dst.into;
+    for (slots) |slot| {
+        into = try attnDecodeSpan(sc, slot.args, .{ .into = into, .first = slot.first, .rows = dst.rows });
+    }
+    return into;
+}
+
+fn launchBatch(sc: *Scope, q: A, slots: []const SpanSlot, splits: usize, dst: SpanDst) !A {
+    const L = dim(q, 0);
+    const H = dim(q, 1);
+    const D = dim(q, 2);
+    const a = slots[0].args;
+    const og = a.groups;
+    if (a.rd > D or a.rd % 2 != 0 or (og > 0 and H % og != 0)) return error.TensorShape;
+
+    var rows: [max_batch_rows * 9]i32 = undefined;
+    var inputs: [15]A = undefined;
+    inputs[0] = q;
+    for (slots, 0..) |slot, i| {
+        const b = slot.args;
+        const K = if (b.topk.ctx != null) dim(b.topk, 1) else 0;
+        const nc = if (K > 0) dim(b.comp, 0) else 0;
+        for (0..dim(b.q, 0)) |r| {
+            // Keep the nine-word ABI. The low two bits select the cache,
+            // the upper bits give the merge its global destination offset.
+            rows[(slot.first - dst.first + r) * 9 ..][0..9].* = .{ ci(b.p0 + r), ci(dst.rows), ci(K), ci(b.window), ci(dim(b.ring, 0)), ci(nc), ci(b.ratio), ci(dst.first * 4 + i), ci(r) };
+        }
+        inputs[1 + 3 * i] = b.ring;
+        inputs[2 + 3 * i] = if (K == 0) b.ring else if (mlx.mlx_array_dtype(b.comp) == .bfloat16) b.comp else try sc.astype(b.comp, .bfloat16);
+    }
+    const meta = try sc.ints(rows[0 .. L * 9], &.{ ci(L), 9 });
+    for (slots, 0..) |slot, i| {
+        const ids = slot.args.topk;
+        inputs[3 + 3 * i] = if (ids.ctx == null or dim(ids, 1) == 0) meta else if (mlx.mlx_array_dtype(ids) == .int32) ids else try sc.astype(ids, .int32);
+    }
+    for (slots.len..4) |i| @memcpy(inputs[1 + 3 * i ..][0..3], inputs[1..4]);
+    inputs[13] = meta;
+    inputs[14] = try f32Const(sc, &.{a.scale});
+    var parts: [3]A = undefined;
+    try launch(sc, &attn_split_nax_ms4_def, &inputs, &.{
+        .{ .shape = &.{ ci(L), ci(H), ci(splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(splits) }, .dt = .float32 },
+    }, .{ H / 16 * 256, L, splits }, .{ 256, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = 16 }, .{ .name = "NSG", .v = 8 }, .{ .name = "KT", .v = 16 },
+    }, &.{.{ .name = "T", .dt = .bfloat16 }}, &parts);
+
+    const shape: [3]c_int = if (og > 0) .{ ci(og), ci(dst.rows), ci(H / og * D) } else .{ ci(dst.rows), ci(H), ci(D) };
+    const freqs = if (a.rd > 0) a.freqs else try sc.zeros(&.{1}, .float32);
+    var o: [1]A = undefined;
+    try launch(sc, &attn_merge_span_ms4_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = &shape, .dt = a.out_dt, .into = dst.into }}, .{ D / 2, H, L }, .{ D / 2, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
 }
 
 /// `kernels.attnDecode` writing directly into rows `[dst.first, dst.first + L)` of a shared
@@ -1187,6 +1366,12 @@ pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSp
     n_ev += 1;
     ev[n_ev] = try attnDecodeSpanSplit(&sc, base_args, 2, dst_solo);
     n_ev += 1;
+    if (spec.attn_nax and kernels.attnDecodeNaxFits(H, D, spec.act, spec.act, false, 0)) {
+        var one = base_args;
+        one.q = try sc.slice(q, 0, 0, 1);
+        ev[n_ev] = try launchBatch(&sc, q, &.{ .{ .args = one, .first = 0 }, .{ .args = one, .first = 1 } }, 2, dst_solo);
+        n_ev += 1;
+    }
     const mq_rows: usize = SOLO_SPLIT_ROWS_MAX + L;
     if (spec.attn_nax and attnDecodeNaxSpanMqFits(L, H, D, mq_rows, 1, spec.act, spec.act, false, 0)) {
         ev[n_ev] = try attnDecodeSpanSplit(&sc, base_args, 1, .{ .into = sc_mod.none, .first = 0, .rows = mq_rows });
@@ -1417,6 +1602,48 @@ test "dsv41_mla_joined: metallib catalog resolves all 6 span and batch specs and
         .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
     };
     try testing.expect(catalog.resolve("dsv41_attn_merge_span", &merge_ins, &.{.bfloat16}, &merge_targs, &res));
+    try testing.expect(catalog.resolve("dsv41_attn_merge_span_ms4", &merge_ins, &.{.bfloat16}, &merge_targs, &res));
+    var merge_bf_sink = merge_ins;
+    merge_bf_sink[3].dtype = .bfloat16;
+    var merge_f32_out = merge_targs;
+    merge_f32_out[4].value = .{ .dtype = .float32 };
+    try testing.expect(catalog.resolve("dsv41_attn_merge_span_ms4", &merge_bf_sink, &.{.float32}, &merge_f32_out, &res));
+
+    const ms4_split_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring0", .dtype = .bfloat16 },
+        .{ .name = "comp0", .dtype = .bfloat16 },
+        .{ .name = "topk0", .dtype = .int32 },
+        .{ .name = "ring1", .dtype = .bfloat16 },
+        .{ .name = "comp1", .dtype = .bfloat16 },
+        .{ .name = "topk1", .dtype = .int32 },
+        .{ .name = "ring2", .dtype = .bfloat16 },
+        .{ .name = "comp2", .dtype = .bfloat16 },
+        .{ .name = "topk2", .dtype = .int32 },
+        .{ .name = "ring3", .dtype = .bfloat16 },
+        .{ .name = "comp3", .dtype = .bfloat16 },
+        .{ .name = "topk3", .dtype = .int32 },
+        .{ .name = "rows", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+    };
+    for ([_]i32{ 256, 512 }) |d_ms4| {
+        const ms4_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "D", .value = .{ .int = d_ms4 } },
+            .{ .name = "HB", .value = .{ .int = 16 } },
+            .{ .name = "NSG", .value = .{ .int = 8 } },
+            .{ .name = "KT", .value = .{ .int = 16 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expect(catalog.resolve("dsv41_attn_split_nax_ms4", &ms4_split_ins, &.{ .float32, .float32, .float32 }, &ms4_targs, &res));
+    }
+    const ms4_bad_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "D", .value = .{ .int = 544 } },
+        .{ .name = "HB", .value = .{ .int = 16 } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+    };
+    try testing.expect(!catalog.resolve("dsv41_attn_split_nax_ms4", &ms4_split_ins, &.{ .float32, .float32, .float32 }, &ms4_bad_targs, &res));
 
     const nax_targs = [_]catalog.RuntimeTarg{
         .{ .name = "D", .value = .{ .int = 512 } },
@@ -1610,6 +1837,53 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
             try testing.expectEqualSlices(f32, ref_f, got_f);
         }
     }
+
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        // Reverse the bindings independently of the output rows. Four-slot MS4
+        // caps splits to `batchSplits(16, 4, 6, 32) == 6`, so compare bit-identically
+        // against the matching 6-split span and numerically against the 16-split span.
+        const ms4_splits = batchSplits(16, 4, total_rows, H);
+        try testing.expectEqual(@as(usize, 6), ms4_splits);
+        var slots: [4]SpanSlot = undefined;
+        var solo_exact = sc_mod.none;
+        var solo_default = sc_mod.none;
+        var first: usize = 0;
+        for (seg_rows, 0..) |n, i| {
+            const args: kernels.DecodeArgs = .{
+                .q = try sc.slice(q_all, 0, first, first + n),
+                .ring = rings[i],
+                .comp = if (i == 0) rings[1] else comps[i],
+                .topk = if (i == 0) try sc.ints(&.{ 4, 8, 13, -1, 5, 20, 35, 1, 2, 6, 9, 21, 0, 7, 11, 16, 18 }, &.{ 1, 17 }) else topks[i],
+                .sink = sink,
+                .p0 = seg_p0s[i],
+                .window = window,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = rd,
+                .qat_fp8 = true,
+                .out_dt = .bfloat16,
+                .groups = og,
+                .nax = true,
+            };
+            slots[3 - i] = .{ .args = args, .first = first };
+            solo_exact = try attnDecodeSpanSplit(&sc, args, ms4_splits, .{ .into = solo_exact, .first = first, .rows = total_rows });
+            solo_default = try attnDecodeSpan(&sc, args, .{ .into = solo_default, .first = first, .rows = total_rows });
+            first += n;
+        }
+        const batch = try decodeBatch(&sc, q_all, &slots);
+        const got = try sc_mod.hostF32(try sc.astype(batch, .float32));
+        const ref_exact = try sc_mod.hostF32(try sc.astype(solo_exact, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_exact), std.mem.sliceAsBytes(got));
+        const ref_default = try sc_mod.hostF32(try sc.astype(solo_default, .float32));
+        var peak: f64 = 1e-6;
+        var max_diff: f64 = 0.0;
+        for (ref_default, got) |a_val, b_val| {
+            try testing.expect(!std.math.isNan(b_val) and !std.math.isInf(b_val));
+            peak = @max(peak, @abs(@as(f64, a_val)));
+            max_diff = @max(max_diff, @abs(@as(f64, a_val) - @as(f64, b_val)));
+        }
+        try testing.expect(max_diff / peak <= 0.015);
+    }
 }
 
 test "dsv41_mla_joined: kvRowRingBatchInPlace matches per-segment kvRowRingInPlace across n=2,5,8" {
@@ -1735,7 +2009,7 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
     const q = try sc.zeros(&.{ 3, 32, 256 }, .bfloat16);
-    const ring = try sc.zeros(&.{ 16, 256 }, .bfloat16);
+    const ring = try sc.zeros(&.{ 96, 256 }, .bfloat16);
     const sink = try sc.zeros(&.{ 1, 32, 1 }, .float32);
     const freqs = try sc.zeros(&.{32}, .float32);
     const args: kernels.DecodeArgs = .{
@@ -1752,6 +2026,18 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
         .groups = 4,
         .nax = spec.attn_nax,
     };
+    if (spec.attn_nax) {
+        var slots: [3]SpanSlot = undefined;
+        for (&slots, 0..) |*slot, i| {
+            var one = args;
+            one.q = try sc.slice(q, 0, i, i + 1);
+            if (i == 2) one.window = 96;
+            slot.* = .{ .args = one, .first = i };
+        }
+        const batch = try decodeBatch(&sc, q, &slots);
+        try sc_mod.evalAll(&.{batch});
+        try testing.expectEqual(after_warm, core.pipelines);
+    }
     const o1 = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
     const o2 = try attnDecodeSpanSplit(&sc, args, 2, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
     const o_mq = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 16 });
@@ -2252,5 +2538,525 @@ test "dsv41_mla_joined: kvRowRingBatchInPlace handles n=9,10 multi-chunk writes 
         const of = try sc_mod.hostF32(try sc.astype(orig_rings[i], .float32));
         const tf = try sc_mod.hostF32(try sc.astype(test_rings[i], .float32));
         try testing.expectEqualSlices(f32, of, tf);
+    }
+}
+
+test "dsv41_mla_joined: 64-slot joined decode B=32,64 attnDecodeSpan matches per-slot attnDecode (packed sparse DSA)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x64_32);
+    const rnd = prng.random();
+    const H: usize = 32;
+    const D: usize = 256;
+    const rd: usize = 64;
+    const window: usize = 64;
+    const cap: usize = 80;
+    const K: usize = 200;
+    const nc: usize = 240;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{rd / 2}, 0.05);
+    // B=32 and B=64 single-row slots (plain joined decode) + a multi-row tail segment past 32 slots.
+    for ([_]usize{ 32, 64 }) |B| {
+        const total_rows: usize = B;
+        const q_all = try makeBf16(&sc, rnd, &.{ ci(total_rows), H, D }, 0.5);
+        const rings = try sc.a.alloc(A, B);
+        defer sc.a.free(rings);
+        const comps = try sc.a.alloc(A, B);
+        defer sc.a.free(comps);
+        const topks = try sc.a.alloc(A, B);
+        defer sc.a.free(topks);
+        for (0..B) |i| {
+            rings[i] = try makeBf16(&sc, rnd, &.{ cap, D }, 0.5);
+            comps[i] = try makeBf16(&sc, rnd, &.{ nc, D }, 0.5);
+            const p = try sc.a.alloc(i32, K);
+            defer sc.a.free(p);
+            for (p, 0..) |*v, j| v.* = if (j % 17 == 0) -1 else @intCast((j * 7 + i * 13) % nc);
+            topks[i] = try sc.ints(p, &.{ 1, ci(K) });
+        }
+        for ([_]bool{ false, nax_gate.verifyQmmNaxAvailable() }) |use_nax| {
+            for ([_]usize{ 4, 0 }) |groups| {
+                var ref_parts = try sc.a.alloc(A, B);
+                defer sc.a.free(ref_parts);
+                var span_out: A = sc_mod.none;
+                for (0..B) |i| {
+                    var grouped_ref = false;
+                    var grouped_span = false;
+                    const args: kernels.DecodeArgs = .{
+                        .q = try sc.slice(q_all, 0, i, i + 1),
+                        .ring = rings[i],
+                        .comp = comps[i],
+                        .topk = topks[i],
+                        .sink = sink,
+                        .p0 = 5 + i * 3,
+                        .window = window,
+                        .scale = scale,
+                        .freqs = freqs,
+                        .rd = rd,
+                        .qat_fp8 = true,
+                        .out_dt = .bfloat16,
+                        .groups = groups,
+                        .grouped = &grouped_ref,
+                        .nax = use_nax,
+                    };
+                    ref_parts[i] = try kernels.attnDecode(&sc, args);
+                    try testing.expectEqual(groups > 0, grouped_ref);
+                    var span_args = args;
+                    span_args.grouped = &grouped_span;
+                    const out = try attnDecodeSpan(&sc, span_args, .{ .into = span_out, .first = i, .rows = total_rows });
+                    try testing.expectEqual(groups > 0, grouped_span);
+                    if (span_out.ctx == null) span_out = out;
+                }
+                const ref_cat = try sc.concat(ref_parts, if (groups > 0) 1 else 0);
+                const got_f = try sc_mod.hostF32(try sc.astype(span_out, .float32));
+                const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
+                try testing.expectEqual(ref_f.len, got_f.len);
+                var peak: f64 = 1e-6;
+                var max_err: f64 = 0.0;
+                for (ref_f, got_f) |r, g| {
+                    try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                    peak = @max(peak, @abs(@as(f64, r)));
+                    max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
+                }
+                if (!use_nax) {
+                    try testing.expectEqualSlices(f32, ref_f, got_f);
+                } else {
+                    // Solo `B=1` NAX uses split-K (`splits > 1`) while wide `B=32/64` NAX uses `splits = 1`;
+                    // BF16 reduction order differs by <= 4e-3 while non-NAX above is bit-identical.
+                    try testing.expect(max_err <= 5e-3);
+                }
+            }
+        }
+    }
+}
+
+test "dsv41_mla_joined: kvRowRingBatchInPlace B=32,64 joined slots matches per-slot kvRowRingInPlace" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x64_33);
+    const rnd = prng.random();
+    const D: usize = 256;
+    const rd: usize = 64;
+    const eps: f32 = 1e-6;
+    const w = try makeBf16(&sc, rnd, &.{D}, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{rd / 2}, 0.05);
+    for ([_]usize{ 32, 64 }) |B| {
+        const cap: usize = 32;
+        const kv_all = try makeBf16(&sc, rnd, &.{ ci(B), D }, 0.5);
+        const pos_host = try sc.a.alloc(i32, B);
+        defer sc.a.free(pos_host);
+        for (pos_host, 0..) |*v, i| v.* = @intCast(i * 7);
+        const pos_all = try sc.ints(pos_host, &.{ci(B)});
+        const ref_rings = try sc.a.alloc(A, B);
+        defer sc.a.free(ref_rings);
+        const got_rings = try sc.a.alloc(A, B);
+        defer sc.a.free(got_rings);
+        const targets = try sc.a.alloc(RingTarget, B);
+        defer sc.a.free(targets);
+        for (0..B) |i| {
+            const init_r = try makeBf16(&sc, rnd, &.{ ci(cap), D }, 0.5);
+            ref_rings[i] = try sc.contiguous(init_r);
+            got_rings[i] = try sc.contiguous(init_r);
+            targets[i] = .{ .ring = got_rings[i], .cap = cap, .row = i, .rows = 1 };
+            try testing.expect(try kernels.kvRowRingInPlace(
+                &sc,
+                try sc.slice(kv_all, 0, i, i + 1),
+                w,
+                freqs,
+                try sc.slice(pos_all, 0, i, i + 1),
+                rd,
+                eps,
+                true,
+                ref_rings[i],
+                cap,
+            ));
+        }
+        try testing.expect(try kvRowRingBatchInPlace(&sc, kv_all, w, freqs, pos_all, rd, eps, true, targets));
+        for (0..B) |i| {
+            const rf = try sc_mod.hostF32(try sc.astype(ref_rings[i], .float32));
+            const gf = try sc_mod.hostF32(try sc.astype(got_rings[i], .float32));
+            try testing.expectEqualSlices(f32, rf, gf);
+        }
+    }
+}
+
+test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=512, mixed window/ratio/K=0, and fallbacks" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x7c12);
+    const rnd = prng.random();
+    const H: usize = 64;
+    const D: usize = 512;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const sink_alt = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{32}, 0.05);
+
+    // 1. n_slots = 1 is rejected cleanly by decodeBatch.
+    {
+        const q1 = try makeBf16(&sc, rnd, &.{ 1, H, D }, 0.5);
+        const r1 = try makeBf16(&sc, rnd, &.{ 64, D }, 0.5);
+        const a1: kernels.DecodeArgs = .{
+            .q = q1,
+            .ring = r1,
+            .sink = sink,
+            .p0 = 10,
+            .window = 64,
+            .scale = scale,
+            .freqs = freqs,
+            .rd = 64,
+            .out_dt = .bfloat16,
+            .nax = true,
+        };
+        try testing.expectError(error.TensorShape, decodeBatch(&sc, q1, &.{.{ .args = a1, .first = 0 }}));
+    }
+
+    // 2. n_slots = 2, 3, 4 on D=512 H=64 with mixed windows, ratios, caps, K=0 vs K>0, unpacked + deduped FP4 picks,
+    //    grouped (OG=8) and ungrouped (OG=0), RD=64 and RD=0, QAT=true and false.
+    const cfg_cases = [_]struct { n: usize, og: usize, rd: usize, qat: bool }{
+        .{ .n = 2, .og = 8, .rd = 64, .qat = true },
+        .{ .n = 3, .og = 0, .rd = 0, .qat = false },
+        .{ .n = 4, .og = 8, .rd = 64, .qat = true },
+    };
+    const slot_rows = [_]usize{ 1, 2, 1, 1 };
+    const slot_p0 = [_]usize{ 200, 180, 160, 210 };
+    const slot_win = [_]usize{ 128, 96, 80, 112 };
+    const slot_cap = [_]usize{ 140, 110, 96, 128 };
+    const slot_ratio = [_]usize{ 0, 2, 4, 1 };
+    const slot_k = [_]usize{ 0, 140, 120, 96 };
+    const slot_nc = [_]usize{ 0, 160, 140, 150 };
+
+    for (cfg_cases) |cc| {
+        var total_rows: usize = 0;
+        for (slot_rows[0..cc.n]) |nr| total_rows += nr;
+        const q_all = try makeBf16(&sc, rnd, &.{ ci(total_rows), H, D }, 0.5);
+
+        var slots: [4]SpanSlot = undefined;
+        var grouped_flags: [4]bool = @splat(false);
+        var solo = sc_mod.none;
+        var first: usize = 0;
+        for (0..cc.n) |i| {
+            const nr = slot_rows[i];
+            const ring = try makeBf16(&sc, rnd, &.{ ci(slot_cap[i]), D }, 0.5);
+            var comp = sc_mod.none;
+            var topk = sc_mod.none;
+            if (slot_k[i] > 0) {
+                const raw_c = try qat_mod.qat(&sc, try makeBf16(&sc, rnd, &.{ ci(slot_nc[i]), D }, 0.5), .fp4_e4m3, 16);
+                const p = try sc.a.alloc(i32, nr * slot_k[i]);
+                defer sc.a.free(p);
+                for (p, 0..) |*v, j| v.* = if (j % 13 == 0) -1 else @intCast((j * 5 + i * 11) % slot_nc[i]);
+                const raw_topk = try sc.ints(p, &.{ ci(nr), ci(slot_k[i]) });
+                if (i == 1 and nr >= 2) {
+                    // Exercise packed FP4 -> unpackPicksDedup feeding decodeBatch.
+                    const pk = try qat_mod.packFp4(&sc, raw_c, .fp4_e4m3, 16);
+                    const ded = try unpackPicksDedup(&sc, pk.codes, pk.scales, raw_topk, slot_nc[i], .fp4_e4m3, 16, .bfloat16);
+                    comp = ded.rows;
+                    topk = ded.ids;
+                } else {
+                    comp = raw_c;
+                    topk = raw_topk;
+                }
+            }
+            const args: kernels.DecodeArgs = .{
+                .q = try sc.slice(q_all, 0, first, first + nr),
+                .ring = ring,
+                .comp = comp,
+                .topk = topk,
+                .sink = sink,
+                .p0 = slot_p0[i],
+                .window = slot_win[i],
+                .scale = scale,
+                .freqs = if (cc.rd > 0) freqs else sc_mod.none,
+                .rd = cc.rd,
+                .qat_fp8 = cc.qat,
+                .out_dt = .bfloat16,
+                .ratio = slot_ratio[i],
+                .groups = cc.og,
+                .grouped = &grouped_flags[i],
+                .nax = true,
+            };
+            slots[cc.n - 1 - i] = .{ .args = args, .first = first };
+            const dst = SpanDst{ .into = solo, .first = first, .rows = total_rows };
+            solo = if (cc.n == 4) try attnDecodeSpanSplit(&sc, args, 4, dst) else try attnDecodeSpan(&sc, args, dst);
+            first += nr;
+        }
+        for (slots[0..cc.n]) |sl| {
+            const k_cnt = if (sl.args.topk.ctx != null) dim(sl.args.topk, 1) else 0;
+            for (0..dim(sl.args.q, 0)) |rr| {
+                try testing.expectEqual(@as(usize, 8), rowSplits(sl.args, k_cnt, rr, total_rows, H, true));
+            }
+        }
+        const got_arr = try decodeBatch(&sc, q_all, slots[0..cc.n]);
+        for (0..cc.n) |i| try testing.expectEqual(cc.og > 0, grouped_flags[i]);
+        const got_f = try sc_mod.hostF32(try sc.astype(got_arr, .float32));
+        const solo_f = try sc_mod.hostF32(try sc.astype(solo, .float32));
+        try testing.expectEqualSlices(f32, solo_f, got_f);
+    }
+
+    // 3. Mixed splits and fallback safety: splits==1, packed FP4, !nax, and mismatched slot sink.
+    {
+        const q2 = try makeBf16(&sc, rnd, &.{ 2, H, D }, 0.5);
+        const r0 = try makeBf16(&sc, rnd, &.{ 64, D }, 0.5);
+        const r1 = try makeBf16(&sc, rnd, &.{ 128, D }, 0.5);
+        const c1 = try makeBf16(&sc, rnd, &.{ 160, D }, 0.5);
+        const p_host = try sc.a.alloc(i32, 120);
+        defer sc.a.free(p_host);
+        for (p_host, 0..) |*v, j| v.* = @intCast((j * 3) % 160);
+        const t1 = try sc.ints(p_host, &.{ 1, 120 });
+        const pk_raw = try qat_mod.qat(&sc, c1, .fp4_e4m3, 16);
+        const pk = try qat_mod.packFp4(&sc, pk_raw, .fp4_e4m3, 16);
+
+        const base0: kernels.DecodeArgs = .{
+            .q = try sc.slice(q2, 0, 0, 1),
+            .ring = r0,
+            .sink = sink,
+            .p0 = 30,
+            .window = 32,
+            .scale = scale,
+            .freqs = freqs,
+            .rd = 64,
+            .qat_fp8 = true,
+            .out_dt = .bfloat16,
+            .groups = 8,
+            .nax = true,
+        };
+        const base1: kernels.DecodeArgs = .{
+            .q = try sc.slice(q2, 0, 1, 2),
+            .ring = r1,
+            .comp = c1,
+            .topk = t1,
+            .sink = sink,
+            .p0 = 150,
+            .window = 100,
+            .scale = scale,
+            .freqs = freqs,
+            .rd = 64,
+            .qat_fp8 = true,
+            .out_dt = .bfloat16,
+            .groups = 8,
+            .nax = true,
+        };
+
+        // 3a. splits == 1 (short window, K = 0).
+        const a0 = base0;
+        var a1 = base0;
+        a1.q = try sc.slice(q2, 0, 1, 2);
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = a0, .first = 0 }, .{ .args = a1, .first = 1 } });
+
+        // 3b. Mixed splits across slots (row 0 splits=1 vs row 1 splits=8).
+        // Match the partition exactly: a single-pass sink and a split merge round differently.
+        const mixed = [_]SpanSlot{ .{ .args = base0, .first = 0 }, .{ .args = base1, .first = 1 } };
+        const first = try attnDecodeSpanSplit(&sc, base0, 8, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
+        const ref = try attnDecodeSpan(&sc, base1, .{ .into = first, .first = 1, .rows = 2 });
+        const got = try decodeBatch(&sc, q2, &mixed);
+        const expected = try sc_mod.hostF32(try sc.astype(ref, .float32));
+        const actual = try sc_mod.hostF32(try sc.astype(got, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+
+        // Single live key (p0=0 -> nw=1, K=0) paired with an 8-split peer leaves
+        // 7 empty splits in MS4; verify bit-identical merge with zero NaNs.
+        var single_key = base0;
+        single_key.p0 = 0;
+        const single_first = try attnDecodeSpanSplit(&sc, single_key, 8, .{ .into = sc_mod.none, .first = 0, .rows = 2 });
+        const single_ref = try attnDecodeSpan(&sc, base1, .{ .into = single_first, .first = 1, .rows = 2 });
+        const single_got = try decodeBatch(&sc, q2, &.{ .{ .args = single_key, .first = 0 }, .{ .args = base1, .first = 1 } });
+        const single_exp = try sc_mod.hostF32(try sc.astype(single_ref, .float32));
+        const single_act = try sc_mod.hostF32(try sc.astype(single_got, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_exp), std.mem.sliceAsBytes(single_act));
+        for (single_act) |v| try testing.expect(!std.math.isNan(v));
+
+        // 4-slot multi-row verify (4x4 = 16 rows > SOLO_SPLIT_ROWS_MAX) uses MS4
+        // with splits=2 instead of falling back to 4 separate span_mq launches.
+        {
+            const v_rows: usize = 16;
+            const q16 = try makeBf16(&sc, rnd, &.{ v_rows, H, D }, 0.5);
+            var v_slots: [4]SpanSlot = undefined;
+            var v_exact = sc_mod.none;
+            var v_mq = sc_mod.none;
+            for (0..4) |si| {
+                const f = si * 4;
+                const vr = try makeBf16(&sc, rnd, &.{ 128, D }, 0.5);
+                const vc = try makeBf16(&sc, rnd, &.{ 160, D }, 0.5);
+                const vp = try sc.a.alloc(i32, 4 * 96);
+                defer sc.a.free(vp);
+                for (vp, 0..) |*v, j| v.* = if (j % 11 == 0) -1 else @intCast((j * 7 + si * 19) % 160);
+                const vt = try sc.ints(vp, &.{ 4, 96 });
+                const va: kernels.DecodeArgs = .{
+                    .q = try sc.slice(q16, 0, f, f + 4),
+                    .ring = vr,
+                    .comp = vc,
+                    .topk = vt,
+                    .sink = sink,
+                    .p0 = 150 + si * 7,
+                    .window = 96,
+                    .scale = scale,
+                    .freqs = freqs,
+                    .rd = 64,
+                    .qat_fp8 = true,
+                    .out_dt = .bfloat16,
+                    .groups = 8,
+                    .nax = true,
+                };
+                v_slots[si] = .{ .args = va, .first = f };
+                v_exact = try attnDecodeSpanSplit(&sc, va, 2, .{ .into = v_exact, .first = f, .rows = v_rows });
+                v_mq = try attnDecodeSpan(&sc, va, .{ .into = v_mq, .first = f, .rows = v_rows });
+            }
+            try testing.expectEqual(@as(usize, 1), rowSplits(v_slots[0].args, 96, 0, v_rows, H, true));
+            const v_got = try decodeBatch(&sc, q16, &v_slots);
+            const v_got_f = try sc_mod.hostF32(try sc.astype(v_got, .float32));
+            const v_exact_f = try sc_mod.hostF32(try sc.astype(v_exact, .float32));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(v_exact_f), std.mem.sliceAsBytes(v_got_f));
+            const v_mq_f = try sc_mod.hostF32(try sc.astype(v_mq, .float32));
+            var v_peak: f64 = 1e-6;
+            var v_max_diff: f64 = 0.0;
+            for (v_mq_f, v_got_f) |a_val, b_val| {
+                try testing.expect(!std.math.isNan(b_val) and !std.math.isInf(b_val));
+                v_peak = @max(v_peak, @abs(@as(f64, a_val)));
+                v_max_diff = @max(v_max_diff, @abs(@as(f64, a_val) - @as(f64, b_val)));
+            }
+            // With qat_fp8=true (3 mantissa bits), 1 FP8 rounding quantum near peak/2 is ~peak/16.
+            try testing.expect(v_max_diff / v_peak <= 0.0625);
+        }
+
+        // Native 8 vs 9 splits: 56 live keys give chunk=7 in both, so the
+        // extra empty partition must preserve even the original span bits.
+        var eight = base0;
+        eight.p0 = 55;
+        eight.window = 96;
+        eight.ring = r1;
+        var nine = base1;
+        nine.window = 521;
+        nine.ring = try makeBf16(&sc, rnd, &.{ 521, D }, 0.5);
+        nine.p0 = 520;
+        try testing.expectEqual(@as(usize, 8), rowSplits(eight, 0, 0, 2, H, true));
+        try testing.expectEqual(@as(usize, 9), rowSplits(nine, 120, 0, 2, H, true));
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = eight, .first = 0 }, .{ .args = nine, .first = 1 } });
+
+        // 3c. Packed FP4 comp_scales != null.
+        var pk0 = base1;
+        pk0.q = base0.q;
+        pk0.comp = pk.codes;
+        pk0.comp_scales = pk.scales;
+        pk0.comp_n = 160;
+        pk0.pack_mode = .fp4_e4m3;
+        pk0.pack_group = 16;
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = pk0, .first = 0 }, .{ .args = base1, .first = 1 } });
+
+        // 3d. !nax and mismatched sink across slots.
+        var simd0 = base0;
+        simd0.nax = false;
+        var simd1 = base1;
+        simd1.nax = false;
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = simd0, .first = 0 }, .{ .args = simd1, .first = 1 } });
+
+        var other = base1;
+        other.qat_fp8 = false;
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = base0, .first = 0 }, .{ .args = other, .first = 1 } });
+        other = base1;
+        other.freqs = try makeF32(&sc, rnd, &.{32}, 0.05);
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = base0, .first = 0 }, .{ .args = other, .first = 1 } });
+        other = base1;
+        other.ring = try sc.astype(other.ring, .float32);
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = base0, .first = 0 }, .{ .args = other, .first = 1 } });
+
+        var ms_sink0 = base1;
+        ms_sink0.q = base0.q;
+        var ms_sink1 = base1;
+        ms_sink1.sink = sink_alt;
+        try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = ms_sink0, .first = 0 }, .{ .args = ms_sink1, .first = 1 } });
+    }
+}
+
+fn checkBatchMatchesSpan(sc: *Scope, q: A, slots: []const SpanSlot) !void {
+    const L = dim(q, 0);
+    var ref = sc_mod.none;
+    for (slots) |slot| ref = try attnDecodeSpan(sc, slot.args, .{ .into = ref, .first = slot.first, .rows = L });
+    const got = try decodeBatch(sc, q, slots);
+    const ref_f = try sc_mod.hostF32(try sc.astype(ref, .float32));
+    const got_f = try sc_mod.hostF32(try sc.astype(got, .float32));
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_f), std.mem.sliceAsBytes(got_f));
+}
+
+test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-byte with one live key" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    var sc = Scope.plain(testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x6488);
+    const rnd = prng.random();
+    const H = 32;
+    const D = 512;
+    const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{32}, 0.05);
+    const q = try makeBf16(&sc, rnd, &.{ 64, H, D }, 0.5);
+    var slots: [8]SpanSlot = undefined;
+    for (0..8) |i| {
+        const first = i * 8;
+        const short = i % 4 == 0;
+        var args: kernels.DecodeArgs = .{
+            .q = try sc.slice(q, 0, first, first + 8),
+            .ring = try makeBf16(&sc, rnd, &.{ 136, D }, 0.5),
+            .sink = sink,
+            .p0 = if (short) 0 else 150 + i * 7,
+            .window = if (short) 1 else 128,
+            .scale = 1.0 / @sqrt(@as(f32, D)),
+            .freqs = freqs,
+            .rd = 64,
+            .qat_fp8 = true,
+            .out_dt = .bfloat16,
+            .groups = 8,
+            .nax = true,
+        };
+        if (!short) {
+            args.comp = try makeBf16(&sc, rnd, &.{ 32, D }, 0.5);
+            var ids: [8 * 16]i32 = undefined;
+            for (&ids, 0..) |*id, j| id.* = @intCast((j * 3 + i) % 32);
+            args.topk = try sc.ints(&ids, &.{ 8, 16 });
+        }
+        try testing.expectEqual(@as(usize, if (short) 1 else 16), rowSplits(args, if (short) 0 else 16, 0, 1, H, true));
+        slots[7 - i] = .{ .first = first, .args = args };
+    }
+    var invalid = slots;
+    invalid[0].args.topk = try sc.slice(slots[0].args.topk, 0, 0, 7);
+    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    invalid[0] = slots[0];
+    invalid[0].args.out_dt = .float32;
+    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    invalid[0] = slots[0];
+    invalid[0].args.groups = 0;
+    try testing.expectError(error.TensorShape, decodeBatch(&sc, q, &invalid));
+    for ([_]usize{ 4, 5, 8 }) |count| {
+        const rows = count * 8;
+        const batch = slots[8 - count ..];
+        var ref = sc_mod.none;
+        for (batch) |slot| {
+            const dst: SpanDst = .{ .into = ref, .first = slot.first, .rows = rows };
+            ref = if (count == 5 and slot.first == 32) try attnDecodeSpan(&sc, slot.args, dst) else try attnDecodeSpanSplit(&sc, slot.args, 2, dst);
+        }
+        const got = try decodeBatch(&sc, try sc.slice(q, 0, 0, rows), batch);
+        const expected = try sc_mod.hostF32(try sc.astype(ref, .float32));
+        const actual = try sc_mod.hostF32(try sc.astype(got, .float32));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+        for (actual) |v| try testing.expect(std.math.isFinite(v));
     }
 }

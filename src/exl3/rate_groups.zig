@@ -559,7 +559,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     return kernels.getNamedKernel(slot, @ptrCast(name.items.ptr), ins, outs, if (resident) try rg_kernels.residentBody(alloc, src, .mixed(kind, group, !tile_major, tile_major)) else src, try header(alloc, dec));
 }
 
-pub const DecodeKey = struct { stride: c_int = 0, lo: c_int = 0, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, down: bool, layout: kernels.GemvLayout, group: c_int = 0, split_proj: bool = false, nsplit: c_int = 0 };
+pub const DecodeKey = struct { stride: c_int = 0, lo: c_int = 0, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, down: bool, layout: kernels.GemvLayout, group: c_int = 0, shared_nax: bool = false, split_proj: bool = false, nsplit: c_int = 0 };
 
 pub var decode_cfgs: kernel_src.CfgCache(DecodeKey, 16) = .{};
 
@@ -589,11 +589,10 @@ fn decodeLaunch(alloc: std.mem.Allocator, key: DecodeKey) !fuse.Launch {
     try ints.append(alloc, .{ .name = "IDIM", .value = key.in_dim });
     try ints.append(alloc, .{ .name = "ODIM", .value = key.out_dim });
     try ints.append(alloc, .{ .name = "FUNNEL", .value = @intFromBool(key.layout.funnel) });
-    std.debug.assert(key.layout.tiles == 1 or (key.group <= 2 and key.layout.tiles == 2));
+    std.debug.assert(key.layout.tiles == 1 or ((key.group <= 2 or (key.shared_nax and key.group == 4)) and key.layout.tiles == 2));
     try ints.append(alloc, .{ .name = "OTPT", .value = key.layout.tiles });
     if (key.group > 0) {
         try ints.append(alloc, .{ .name = "GROUP", .value = key.group });
-        try ints.append(alloc, .{ .name = "NSLOTS", .value = key.nslots });
     }
     return .{ .tgs = tgs, .threads = 128, .ints = ints.items, .outs = outs };
 }
@@ -831,10 +830,10 @@ pub var fused_shared_first: ?bool = null;
 /// Test and bench arm: disables NAX matmul2d for the multi-row shared expert.
 pub var shared_nax_off: bool = false;
 
-/// Test and bench arm: disables `9..32`-row sorted NAX routing (forces SIMD decode).
+/// Test and bench arm: disables `9..64`-row sorted NAX routing (forces SIMD decode).
 pub var routed_nax_off: bool = false;
 
-/// Calls redirected from `moeDecodeClamped*` onto the sorted NAX prefill path (`9..32` rows); a test seam.
+/// Calls redirected from `moeDecodeClamped*` onto the sorted NAX prefill path (`9..64` rows); a test seam.
 pub var routed_nax_calls: u64 = 0;
 
 /// One set for each side of the host: an array belongs to the side that made it.
@@ -960,7 +959,7 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
             .outs = &.{"prep"},
         },
         .pair => return .{
-            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .split_proj = true, .nsplit = k.nsplit }),
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .split_proj = true, .nsplit = k.nsplit }),
             .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
@@ -977,7 +976,7 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
             };
         },
         .down => return .{
-            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .nsplit = k.nsplit }),
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .nsplit = k.nsplit }),
             .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
             .outs = &.{"y"},
@@ -1064,7 +1063,10 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     defer arena.deinit();
     const alloc = arena.allocator();
     const coded = k.stage == .pair or k.stage == .down;
-    const a = try routedPart(alloc, k, if (coded) try headerOf(alloc, k.dec) else "");
+    var a = try routedPart(alloc, k, if (coded) try headerOf(alloc, k.dec) else "");
+    if (coded and k.group > 0) {
+        a.body = try std.mem.replaceOwned(u8, alloc, a.body, "threadgroups_per_grid.y", "FZ_AY");
+    }
     const b = try sharedPart(alloc, k, if (coded) try headerOf(alloc, k.sdec) else "");
     const full = try fuse.source(alloc, a, b);
     const resident = k.inter_stride != 0 and k.stage != .prep;
@@ -2091,8 +2093,10 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
 
 /// Per-call options for `moeDecodeClampedWith`.
 pub const DecodeOpts = struct {
-    /// Disables `9..32`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
+    /// Disables `9..64`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
     routed_nax_off: bool = false,
+    /// Keep floating-point activations above DECODE_ROWS_MAX even when INT8 prefill is enabled.
+    force_bf16: bool = false,
     /// Optional output dtype used only when the sorted NAX path fires (`null` = `out_dtype`).
     nax_out_dtype: ?mlx.mlx_dtype = null,
     /// Optional 4-copy hyper-connection stream expand folded into `finishSortedInverseSharedExpand` or `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
@@ -2162,7 +2166,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
     const arm = sortedNaxArm(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt);
     if (arm != .simd_decode) {
-        const force_bf16 = rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
+        const force_bf16 = opts.force_bf16 or rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
         const y = try moePrefillFromWith(
             s,
             x,
@@ -2225,7 +2229,19 @@ var sort_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 var sort_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-const GroupWindows = struct { starts: mlx.mlx_array, nlives: mlx.mlx_array, inverse: mlx.mlx_array, local: mlx.mlx_array, per_all: c_int };
+const GroupWindows = struct {
+    starts: mlx.mlx_array,
+    nlives: mlx.mlx_array,
+    inverse: mlx.mlx_array,
+    local: mlx.mlx_array,
+    per_all: c_int,
+    n: c_int,
+
+    // Both scans pack each group's live windows from its segment start, one or more slots apiece.
+    pub fn dispatchLen(w: GroupWindows, experts: u32) c_int {
+        return @min(w.n, w.per_all + @as(c_int, @intCast(experts)));
+    }
+};
 
 pub const SortedWindows = struct {
     sorted: mlx.mlx_array,
@@ -2311,7 +2327,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     var out: SortedWindows = .{
         .sorted = .{ .ctx = null },
         .order_i = .{ .ctx = null },
-        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all },
+        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n },
     };
     errdefer out.deinit();
     out.w.starts = try getOut(ov2, 1);
@@ -2384,7 +2400,7 @@ pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array,
     const kernel = try kernels.getNamedKernel(&group_window_kernel, "sushi_exl3_rg_windows", &.{ "eids", "order", "count", "meta" }, &.{ "starts", "nlives", "inverse", "local" }, rg_kernels.GROUP_WINDOW_SOURCE, "");
     const ov = try kernels.applyOuts(s, kernel, &.{ sorted, order, count, rb.meta }, cfg, 4);
     defer _ = mlx.mlx_vector_array_free(ov);
-    var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all };
+    var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n };
     errdefer for ([_]mlx.mlx_array{ out.starts, out.nlives, out.inverse, out.local }) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
@@ -2581,7 +2597,7 @@ fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
 fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
     const lo: c_int = @as(c_int, @intCast(g)) * w.per_all + @as(c_int, @intCast(rb.base[g]));
-    const len = w.per_all + @as(c_int, @intCast(rb.experts_of[g]));
+    const len = w.dispatchLen(rb.experts_of[g]);
     var starts = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(starts);
     try mlx.check(mlx.mlx_slice(&starts, w.starts, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));

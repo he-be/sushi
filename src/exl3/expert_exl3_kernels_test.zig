@@ -4504,7 +4504,7 @@ test "exl3 GLM GPU windows match host metadata with zero padded windows" {
             const gpu = metadata.table;
             defer _ = mlx.mlx_array_free(gpu.starts);
             defer _ = mlx.mlx_array_free(gpu.nlives);
-            try std.testing.expectEqual(@as(c_int, @intCast((n + @as(usize, @intCast(win)) - 1) / @as(usize, @intCast(win)) + experts)), gpu.nwin);
+            try std.testing.expectEqual(@as(c_int, @intCast(@min(n, (n + @as(usize, @intCast(win)) - 1) / @as(usize, @intCast(win)) + experts))), gpu.nwin);
             try mlx.check(mlx.mlx_array_eval(gpu.starts));
             try mlx.check(mlx.mlx_array_eval(gpu.nlives));
             const starts = mlx.mlx_array_data_uint32(gpu.starts).?[0..@intCast(gpu.nwin)];
@@ -7395,8 +7395,12 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
 
         const xh = try alloc.alloc(u16, total_rows * c.in_dim);
         defer alloc.free(xh);
-        for (xh) |*v| {
-            const f: f32 = (rnd.float(f32) - 0.5) * 0.25;
+        for (xh, 0..) |*v, i| {
+            // Row 1 of every group is tiny (< 2^-110 after H128) so `prepareIndexedI8` flags a negative
+            // rescue scale: this drives the fast kernel's `neg_s` path, where the positive-scale rows of the
+            // same 16-row fragment also go through the vector `nax_i8_deq`, bit-exact with the reference.
+            const tiny = (i / c.in_dim) % c.rows == 1;
+            const f: f32 = (rnd.float(f32) - 0.5) * 0.25 * (if (tiny) std.math.ldexp(@as(f32, 1), -120) else 1.0);
             v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
         }
         const x_raw = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(total_rows), @intCast(c.in_dim) }, 2, .bfloat16);
@@ -7404,6 +7408,17 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
 
         var prep = try kernels.prepareIndexedI8(s, x_raw, suh, slots);
         defer prep.deinit();
+        if (c.rows > 1) {
+            try mlx.check(mlx.mlx_array_eval(prep.scales));
+            const kb = c.in_dim / 128;
+            const sc_host = (mlx.mlx_array_data_float32(prep.scales) orelse return error.Unreadable)[0 .. total_rows * kb];
+            for (0..c.groups) |g| {
+                for (0..kb) |b| {
+                    try t.expect(sc_host[(g * c.rows + 1) * kb + b] < 0.0);
+                    try t.expect(sc_host[(g * c.rows) * kb + b] > 0.0);
+                }
+            }
+        }
 
         // 1. Unfused innerDenseNaxI8Fast must be bit-exact with GEMM_NAX_I8_DENSE_SOURCE.
         kernels.dense_i8_fast_force = false;
@@ -7764,4 +7779,8 @@ test "exl3 moe_i8_bn64: multi-expert window runs with inactive SGs, KB=1..3, til
         const n_el = total_rows * out_dim;
         try t.expectEqualSlices(u16, (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..n_el], (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0..n_el]);
     }
+}
+
+test "exl3 uniform verify: serial bytes through 16, Cooler INT8 and FP16 NAX at 17..64 and SIMD fallback" {
+    try @import("rate_groups_test.zig").checkWideVerify(false);
 }

@@ -16,6 +16,18 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const html = assembleWebuiHtml();
 const primitivesCode = html.match(/<script id="primitivesScript">([\s\S]*?)<\/script>/)[1];
 const boardCode = html.match(/<script id="boardScript">([\s\S]*?)<\/script>/)[1];
+const markdownCode = require('node:fs').readFileSync(path.join(REPO_ROOT, 'src/webui/js/markdown.js'), 'utf8');
+const coreHelpersCode = `
+function el(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function icon(name, size) { return window.SushiUI.icon(name, size); }
+function chatHasFileContent() { return false; }
+function callResearchTools() { return Promise.reject(new Error('no tools in board harness')); }
+`;
 const bodyHtml = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/body.html'), 'utf8');
 const stylesCss = fs.readFileSync(path.join(REPO_ROOT, 'src/webui/styles.css'), 'utf8');
 
@@ -44,6 +56,7 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
   );
   const requests = [];
   const toasts = [];
+  const winListeners = Object.create(null);
   const subs = new Set();
   const modelStore = {
     list: models.slice(),
@@ -86,6 +99,7 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
   const win = {
     document,
     AbortController,
+    navigator: { clipboard: { writeText: async () => {} } },
     URL,
     Date,
     Math,
@@ -97,7 +111,7 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
     Map,
     JSON,
     Promise,
-    localStorage: { getItem: () => null, setItem: () => {} },
+    localStorage: (() => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)) }; })(),
     setTimeout: (fn, ms) => {
       const id = nextTimerId++;
       timers.set(id, { fn, ms });
@@ -106,8 +120,9 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
     clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 1,
     clearInterval: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (t, fn) => { (winListeners[t] ||= new Set()).add(fn); },
+    removeEventListener: (t, fn) => { winListeners[t]?.delete(fn); },
+    dispatchEvent: (ev) => { for (const fn of [...(winListeners[ev.type] || [])]) fn(ev); },
     api,
     modelStore,
     toast: (msg, tone) => toasts.push({ msg, tone }),
@@ -116,6 +131,8 @@ function bootBoardHarness({ models = [], handlers = {} } = {}) {
   win.window = win;
   const ctx = vm.createContext(win);
   vm.runInContext(primitivesCode, ctx);
+  vm.runInContext(coreHelpersCode, ctx);
+  vm.runInContext(markdownCode, ctx);
   vm.runInContext(boardCode, ctx);
   assert.ok(ctx.sushiBoard, 'boardScript must expose window.sushiBoard');
   return { ctx, win, document, requests, toasts, modelStore, timers };
@@ -505,6 +522,81 @@ async function main() {
     document.getElementById('boardAbortAll').click();
     await flushMicrotasks();
     assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/board/workers/abort-all'));
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 2b. Active time: <60s -> `45s`, <1h -> `3m50s`/`59m59s`, >=1h -> `1h 1m` (never `MM:SS`),
+  //     with live tick re-renders patching the same cell node in place.
+  {
+    const mkWorker = (id, state, activeSec) => ({
+      worker_id: id, name: id, state, turns: 1, prompt_tokens: 1000, ...(activeSec === undefined ? {} : { active_sec: activeSec }),
+    });
+    const tickWorkers = [
+      mkWorker('tick-sec', 'running', 0),
+      mkWorker('tick-min', 'running', 230),
+      mkWorker('tick-hour', 'running', 3599),
+      mkWorker('tick-long', 'running', 45000),
+      mkWorker('tick-dead', 'done', 3660),
+      mkWorker('tick-none', 'running', undefined),
+    ];
+    const { win, document } = bootBoardHarness({
+      models: [{ id: 'Model-A', state: 'ready' }],
+      handlers: {
+        'GET /api/board/workers': () => makeResp(200, { workers: tickWorkers }),
+      },
+    });
+    const { formatActiveTime, formatActiveTooltip } = win.SushiBoardModules;
+    const fmtCases = [
+      [undefined, '—'], [null, '—'], ['', '—'], [NaN, '—'], [-1, '—'],
+      [0, '0s'], [5, '5s'], [45, '45s'], [59, '59s'], [60, '1m0s'], [65, '1m5s'],
+      [230, '3m50s'], [3599, '59m59s'], [3600, '1h 0m'], [3660, '1h 1m'], [45000, '12h 30m'],
+      [86399, '23h 59m'], [86400, '1d 0h'], [8553600, '99d'],
+    ];
+    for (const [input, want] of fmtCases) {
+      assert.equal(formatActiveTime(input), want, `formatActiveTime(${String(input)})`);
+      assert.doesNotMatch(formatActiveTime(input), /^\d{2}:\d{2}$/, 'Active time must never render MM:SS/HH:MM');
+    }
+    assert.equal(formatActiveTooltip(230), 'Active time: 3m50s');
+    assert.equal(formatActiveTooltip(3599), 'Active time: 59m59s');
+    assert.equal(formatActiveTooltip(3660), 'Active time: 1h 1m');
+    assert.equal(formatActiveTooltip(undefined), 'Active time unavailable');
+
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const activeCell = (wid) => document.querySelector(`#boardWorkers tr.bw-row[data-worker-id="${wid}"] .bw-active`);
+    assert.equal(activeCell('tick-sec').textContent, '0s');
+    assert.equal(activeCell('tick-min').textContent, '3m50s');
+    assert.equal(activeCell('tick-min').getAttribute('title'), 'Active time: 3m50s');
+    assert.equal(activeCell('tick-hour').textContent, '59m59s');
+    assert.equal(activeCell('tick-long').textContent, '12h 30m');
+    assert.equal(activeCell('tick-dead').textContent, '1h 1m');
+    assert.ok(activeCell('tick-dead').className.includes('is-muted'), 'ended worker active time is muted');
+    assert.equal(activeCell('tick-none').textContent, '—');
+    assert.ok(activeCell('tick-none').className.includes('is-muted'), 'missing active_sec renders muted dash');
+
+    // Live tick: re-render with incremented active_sec patches the same span node.
+    const propsMod = win.SushiBoardModules;
+    assert.equal(propsMod.formatActiveTime(3599), '59m59s', 'tick boundary precondition');
+    const hourSpan = activeCell('tick-hour');
+    const bumped = tickWorkers.map((w) => (w.worker_id === 'tick-hour' ? { ...w, active_sec: 3600 } : w));
+    win.sushiBoard._modules.workers.render(bumped, true);
+    assert.strictEqual(activeCell('tick-hour'), hourSpan, 'active tick patches the same span node');
+    assert.equal(hourSpan.textContent, '1h 0m', '59m59s -> 1h 0m at 3600s');
+    assert.equal(hourSpan.getAttribute('title'), 'Active time: 1h 0m');
+
+    const secSpan = activeCell('tick-sec');
+    const bumped2 = bumped.map((w) => (w.worker_id === 'tick-sec' ? { ...w, active_sec: 45 } : w));
+    win.sushiBoard._modules.workers.render(bumped2, true);
+    assert.strictEqual(activeCell('tick-sec'), secSpan, 'sub-minute tick patches the same span node');
+    assert.equal(secSpan.textContent, '45s');
+
+    // CSS keeps the widest values (`59m59s`, `12h 30m`) on one line, right-aligned, tabular.
+    assert.match(stylesCss, /#boardPanel \.bw-table \.bw-active \{[^}]*font-variant-numeric: tabular-nums/, 'active time uses tabular nums');
+    assert.match(stylesCss, /#boardPanel \.bw-table \.bw-active \{[^}]*white-space: nowrap/, 'active time never wraps');
+    assert.match(stylesCss, /#boardPanel \.bw-table td\.bw-active-td \{[^}]*text-align: right/, 'active column stays right-aligned');
 
     win.sushiBoard.show('dashboard');
   }
@@ -1246,6 +1338,178 @@ async function main() {
     assert.match(bodyHtml, /id="dashReqStatusPill"[^>]*><span class="dot off" aria-hidden="true"/, '#dashReqStatusPill .dot has aria-hidden="true"');
     assert.match(stylesCss, /\.ui-field-hint\s*\{[^}]*overflow-wrap:\s*anywhere/, '.ui-field-hint wraps unbreakable path segments');
     assert.match(stylesCss, /\.set \.ctl \.hint\s*\{[^}]*overflow-wrap:\s*anywhere/, '.set .ctl .hint wraps unbreakable path segments');
+  }
+
+
+  // 6. Board Markdown rendering regressions (feed <-> session-log parity):
+  //    CRLF worker posts, literal \n escapes, tight lists, code spans/blocks, tables,
+  //    @mentions inside Markdown, DOMPurify XSS safety, and board log full-text preference.
+  {
+    const feedMsgs = [
+      // CRLF from a worker tool-call argument: heading + tight list + fence must all survive.
+      { seq: 1, ts_ms: 1700000000000, agent: 'alice-1', text: '# Status\r\n\r\n**Done:** fixed rendering.\r\n- one\r\n- two\r\n\r\n```zig\r\nconst x = 1;\r\n```' },
+      // Literal \n escapes (double-escaped JSON): unescape to real structure.
+      { seq: 2, ts_ms: 1700000001000, agent: 'bob-2', text: '**Result:** ok\\n- literal item\\n- second item' },
+      // Mentions inside Markdown: pills in prose/strong/headings; never in code spans, links, or autolinks.
+      { seq: 3, ts_ms: 1700000002000, agent: 'carol-3', text: '## Review @alice-1\n\nHi @alice-1 see `code @bob-2 span` and [@dave-3](https://example.com/@erin-4) plus https://example.com/@frank-5 done. **@grace-6** owed.' },
+      // XSS: raw HTML-ish text stays text; dangerous schemes never become links (DOMPurify absent in MiniDOM harness).
+      { seq: 4, ts_ms: 1700000003000, agent: 'heidi-7', text: '<script>alert(1)</script> **bold** <img src=x onerror=alert(1)> [x](javascript:alert(1)) https://ok.example/p_(a)' },
+      // Tight lists after a heading/lead-in, ordered start, nested lists, tables, code spans/blocks.
+      { seq: 5, ts_ms: 1700000004000, agent: 'ivan-8', text: '### Steps\n3. third\n4. fourth\n\n- outer\n  - inner\n- back\n\nUse ``a ` b`` and `zig build lint`:\n\n```js\nrenderBoardMarkdown(x);\n```\n\n| File | Fix |\n|:---|---:|\n| `board.js` | tight |' },
+      // Underscore emphasis + snake_case + glob prose.
+      { seq: 6, ts_ms: 1700000005000, agent: 'judy-9', text: 'This is _italic_ and __bold__; call foo_bar_baz() / MAX_DOM_MESSAGES; match src/**/*.zig computed 3 * 4.' },
+    ];
+    const { win, document } = bootBoardHarness({
+      models: [{ id: 'Model-A', state: 'ready' }],
+      handlers: {
+        'GET /api/board/messages': () => makeResp(200, { head: feedMsgs.length, clear_gen: 0, messages: feedMsgs }),
+        'GET /api/board/wait': () => makeResp(200, { head: feedMsgs.length, clear_gen: 0, timed_out: true, messages: [] }),
+        'GET /api/board/workers': () => makeResp(200, {
+          workers: [{ worker_id: 'w1', name: 'alice-1', state: 'running', turns: 1 }],
+        }),
+        'GET /api/board/workers/w1/log': () => makeResp(200, {
+          worker_id: 'w1', name: 'alice-1', state: 'running', access_mode: 'full_access', model: 'Model-A',
+          head: 2,
+          counts: { board: 1, assistant: 1 },
+          entries: [
+            // Board entries carry a collapsed 240-byte summary lead-in AND the full text.
+            // The drawer must render the FULL Markdown (feed parity), not the collapsed preview.
+            { seq: 1, ts_ms: 1700000006000, turn: 2, category: 'board', kind: 'board_post', summary: '[delivery=auto notify=true] **Done:** fixed board.js tight lists @bob-2', text: '**Done:** fixed `board.js`.\n\n- tight lists parse\n- CRLF handled\n\n```zig\nconst ok = true;\n```' },
+            { seq: 2, ts_ms: 1700000007000, turn: 2, category: 'assistant', kind: 'assistant', text: '## Session reply\n\n1. first\n2. second' },
+          ],
+        }),
+      },
+    });
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const feedBody = (seq) => document.querySelector(`#boardFeed .board-msg[data-seq="${seq}"] .board-msg-body`);
+    const tags = (seq) => [...feedBody(seq).childNodes].map((n) => n.tagName);
+
+    // --- CRLF: heading, tight list (all items), and fenced block survive ---
+    assert.deepEqual(tags(1), ['H1', 'P', 'UL', 'DIV'], 'CRLF message: heading/para/list/code-block structure');
+    assert.equal(feedBody(1).querySelector('h1').textContent, 'Status');
+    assert.equal(feedBody(1).querySelector('strong').textContent, 'Done:');
+    const directUlItems = (root) => [...(root.childNodes.find((n) => n.tagName === 'UL')?.childNodes || [])].filter((n) => n.tagName === 'LI');
+    const directOlItems = (root) => [...(root.childNodes.find((n) => n.tagName === 'OL')?.childNodes || [])].filter((n) => n.tagName === 'LI');
+    assert.equal(directUlItems(feedBody(1)).length, 2, 'CRLF tight list keeps every item');
+    assert.equal(feedBody(1).querySelector('.code-block pre').textContent, 'const x = 1;', 'CRLF fence body intact');
+    assert.equal(feedBody(1).querySelector('.code-block .cb-head span').textContent, 'zig', 'CRLF fence language intact');
+
+    // --- Literal \n escapes: become a real paragraph + tight list ---
+    assert.deepEqual(tags(2), ['P', 'UL'], 'literal-escape message: paragraph then list');
+    assert.equal(directUlItems(feedBody(2)).map((li) => li.textContent).join('|'), 'literal item|second item');
+
+    // --- Mentions: prose/heading/strong pills; code/link/autolink untouched ---
+    const mentions3 = [...feedBody(3).querySelectorAll('.board-mention')].map((p) => p.textContent);
+    assert.deepEqual(mentions3, ['@alice-1', '@alice-1', '@grace-6'], 'mentions pillified in heading/prose/strong only');
+    assert.equal(feedBody(3).querySelector('code').textContent, 'code @bob-2 span', 'code span keeps @mention as literal code');
+    const links3 = [...feedBody(3).querySelectorAll('a')].map((a) => a.getAttribute('href') || a.href);
+    assert.deepEqual(links3, ['https://example.com/@erin-4', 'https://example.com/@frank-5'], 'link and autolink hrefs intact, no mention pill inside');
+    assert.equal(feedBody(3).querySelector('h2').textContent.includes('@alice-1'), true);
+
+    // --- XSS safety (MiniDOM has no DOMPurify; renderer builds DOM nodes, never innerHTML) ---
+    assert.equal(feedBody(4).querySelectorAll('script').length, 0, 'script text never becomes an element');
+    assert.equal(feedBody(4).querySelectorAll('img').length, 0, 'img onerror text never becomes an element');
+    assert.equal(feedBody(4).querySelector('strong').textContent, 'bold');
+    const safeLink4 = feedBody(4).querySelector('a');
+    assert.equal(safeLink4?.getAttribute('href') || safeLink4?.href, 'https://ok.example/p_(a)', 'only the safe autolink becomes a link');
+    assert.equal([...feedBody(4).querySelectorAll('*')].some((el) => [...(el._attrs?.keys() || [])].some((a) => /^on/i.test(a))), false, 'no inline event handlers');
+
+    // --- Tight structure: ordered start, nested lists, code spans/blocks, tables ---
+    const ol5 = feedBody(5).querySelector('ol');
+    assert.equal(ol5.start, 3, 'tight ordered list keeps start=3');
+    assert.equal(directUlItems(feedBody(5)).length, 2, 'outer list items');
+    assert.equal(feedBody(5).querySelector('ul ul li').textContent, 'inner', 'nested tight list item');
+    const codes5 = [...feedBody(5).querySelectorAll('p code')].map((c) => c.textContent);
+    assert.deepEqual(codes5, ['a ` b', 'zig build lint'], 'multi-backtick and plain code spans');
+    assert.equal(feedBody(5).querySelector('.code-block pre').textContent, 'renderBoardMarkdown(x);');
+    assert.deepEqual([...feedBody(5).querySelectorAll('th')].map((c) => c.textContent), ['File', 'Fix'], 'table header');
+    assert.equal(feedBody(5).querySelector('td code')?.textContent, 'board.js', 'table cell code span');
+    assert.equal(feedBody(5).childNodes.filter((n) => n.tagName === 'H3').length, 1, 'heading before tight list');
+
+    // --- Underscore emphasis vs snake_case/glob ---
+    assert.equal(feedBody(6).querySelectorAll('em').length, 1, '_italic_ emphasizes once');
+    assert.equal(feedBody(6).querySelectorAll('strong').length, 1, '__bold__ emphasizes once');
+    assert.match(feedBody(6).textContent, /foo_bar_baz\(\)/, 'snake_case stays literal');
+    assert.match(feedBody(6).textContent, /MAX_DOM_MESSAGES/, 'constant stays literal');
+    assert.match(feedBody(6).textContent, /src\/\*\*\/\*\.zig/, 'glob prose stays literal');
+
+    // --- CSS parity: board prose wraps hard lines like chat (.content p pre-wrap) ---
+    assert.match(stylesCss, /#boardPanel \.board-md p \{[^}]*pre-wrap/, '.board-md p preserves line breaks');
+    assert.match(stylesCss, /#boardPanel \.board-md li \{[^}]*pre-wrap/, '.board-md li preserves continuation breaks');
+
+    // --- Session-log board entries render the FULL text (feed parity), not the collapsed summary ---
+    document.querySelector('#boardWorkers tr.bw-row[data-worker-id="w1"] .bw-worker-btn').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const boardEntry = document.querySelector('#boardLogList .entry-board');
+    assert.ok(boardEntry, 'board log entry rendered');
+    const boardEntryBody = boardEntry.querySelector('.board-log-summary.board-md');
+    assert.ok(boardEntryBody, 'board log full-text body rendered inline');
+    assert.equal(boardEntryBody.querySelector('code')?.textContent, 'board.js', 'full text code span (not collapsed summary)');
+    assert.equal(directUlItems(boardEntryBody).length, 2, 'full text tight list');
+    assert.equal(boardEntryBody.querySelector('.code-block pre')?.textContent, 'const ok = true;', 'full text fenced block');
+    assert.equal(boardEntry.querySelector('.board-log-detail'), null, 'no duplicate Details when full text renders inline');
+    const asstEntry = document.querySelector('#boardLogList .board-log-assistant-body.board-md');
+    assert.ok(asstEntry, 'assistant session entry rendered');
+    assert.equal(directOlItems(asstEntry).length, 2, 'assistant tight ordered list');
+
+    win.sushiBoard.show('dashboard');
+  }
+
+  // 7. Board Workers bottom drag-resize handle (min 2 rows, default 4 rows, max 16 rows)
+  {
+    const { win, document } = bootBoardHarness({ workers: [], messages: [] });
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    const card = document.getElementById('boardWorkersCard');
+    const handle = document.getElementById('boardWorkersResizer');
+    assert.ok(handle, '#boardWorkersResizer handle exists');
+    assert.equal(handle.getAttribute('aria-valuemin'), '2');
+    assert.equal(handle.getAttribute('aria-valuemax'), '16');
+    assert.equal(handle.getAttribute('aria-valuenow'), '4', 'defaults to 4 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '181px', 'default 4 rows = 29 + 4*38 = 181px');
+
+    // Drag down +114px (+3 rows -> 7 rows = 295px)
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientY: 200, preventDefault() {} });
+    win.dispatchEvent({ type: 'pointermove', pointerId: 1, clientY: 314 });
+    win.dispatchEvent({ type: 'pointerup', pointerId: 1, clientY: 314 });
+    assert.equal(handle.getAttribute('aria-valuenow'), '7', 'drag down expands to 7 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '295px');
+    assert.equal(win.localStorage.getItem('sushi-board-workers-rows'), '7');
+
+    // Drag up past min clamps at 2 rows (105px)
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, clientY: 300, preventDefault() {} });
+    win.dispatchEvent({ type: 'pointermove', pointerId: 2, clientY: 0 });
+    win.dispatchEvent({ type: 'pointerup', pointerId: 2, clientY: 0 });
+    assert.equal(handle.getAttribute('aria-valuenow'), '2', 'clamps at min 2 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '105px');
+
+    // Drag down past max clamps at 16 rows (637px)
+    handle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 3, clientY: 100, preventDefault() {} });
+    win.dispatchEvent({ type: 'pointermove', pointerId: 3, clientY: 1200 });
+    win.dispatchEvent({ type: 'pointerup', pointerId: 3, clientY: 1200 });
+    assert.equal(handle.getAttribute('aria-valuenow'), '16', 'clamps at max 16 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '637px');
+
+    // Double-click resets to default 4 rows (181px)
+    handle.dispatchEvent({ type: 'dblclick' });
+    assert.equal(handle.getAttribute('aria-valuenow'), '4', 'dblclick resets to 4 rows');
+    assert.equal(card.style.getPropertyValue('--bw-scroll-max'), '181px');
+
+    // Keyboard shortcuts
+    handle.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '5');
+    handle.dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '2');
+    handle.dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '16');
+    handle.dispatchEvent({ type: 'keydown', key: '0', preventDefault() {} });
+    assert.equal(handle.getAttribute('aria-valuenow'), '4');
+
+    win.sushiBoard.show('dashboard');
   }
 
   console.log('Web UI board (headless Node): passed (Create, Settings, Workers Table, Log compaction, 404 fallback, CSS tokens)');

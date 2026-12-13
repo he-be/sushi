@@ -16,6 +16,7 @@ const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
 const round_cost_mod = @import("round_cost.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
+const prefill_rows = @import("prefill_rows.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
 const slot_admission = @import("slot_admission.zig");
@@ -35,6 +36,7 @@ pub const probeWidthAtRoom = Planner.probeWidthAtRoom;
 pub const PooledAcceptance = Planner.PooledAcceptance;
 const mtp_policy = @import("mtp_policy.zig");
 const spec_types = @import("spec_types.zig");
+const timeline = @import("timeline_trace.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const LoopAction = scheduler_mod.LoopAction;
 const Scheduler = scheduler_mod.Scheduler;
@@ -230,6 +232,8 @@ const PlannerPrices = struct {
     slots: []const *Slot,
     geometry: group_cost_mod.GroupShape,
     fused_plain: bool = true,
+    verify_cap: usize = 0,
+    tick_plain: ?Planner.Price = null,
 
     fn init(slots: []const *Slot) PlannerPrices {
         const xfm = arch_handle.trunk(slots[0].model.handle.?);
@@ -410,6 +414,15 @@ const PlannerPrices = struct {
         return .{ .ms = @floatCast(mean), .variance = @floatCast(variance), .samples = pooled_n, .mean_upper_ms = @floatCast(mean + 2 * @sqrt(mean_variance)) };
     }
 
+    fn plainMeanLower(ms: f32, variance: f32, mean_weight_sq: f32) f32 {
+        return @max(@as(f32, 0), ms - 2 * @sqrt(@max(@as(f32, 0), variance * mean_weight_sq)));
+    }
+
+    fn plainMeanSigma(plain: Planner.Price) f32 {
+        if (plain.mean_lower_ms) |lo| return @max(@as(f32, 0), plain.ms - lo) * 0.5;
+        return @sqrt(@max(@as(f32, 0), plain.variance));
+    }
+
     /// Analytical/interpolated fused latency fallback anchored on measured `plain_ms(n)` plus
     /// the empirical marginal per-draft verify cost from trusted speculative rounds in the same
     /// format/KV/mode cohort (`plain_ms(n) + row_ms * sum(widths)`). Prevents `price=null` stalls
@@ -417,6 +430,7 @@ const PlannerPrices = struct {
     /// concurrency transitions (`c=4 -> c=3 -> c=2 -> c=1`).
     fn interpolatedPrice(self: *const PlannerPrices, widths: []const u8, plain: Planner.Price) ?Planner.Price {
         if (!std.math.isFinite(plain.ms) or plain.ms <= 0 or !std.math.isFinite(plain.variance) or plain.variance < 0) return null;
+        if (plain.latency_base_ms) |base_ms| if (!std.math.isFinite(base_ms) or base_ms <= 0) return null;
         const query = self.queryFor(self.slots, widths);
         const d_cand = query.meta.sum_drafts;
         const w_cand = query.meta.width;
@@ -428,8 +442,6 @@ const PlannerPrices = struct {
 
         var best_same_n: ?Planner.Price = null;
         var best_same_upper: f32 = 0;
-        var best_cross_n: ?Planner.Price = null;
-        var best_cross_upper: f32 = 0;
 
         for (&table.shapes) |*entry| {
             if (entry.cell.n == 0 or !Need.trusted.takes(table, entry.cell)) continue;
@@ -448,10 +460,12 @@ const PlannerPrices = struct {
                 if (d_cand > d_ref and (w_cand > w_ref + 2 or d_cand > 2 * d_ref)) continue;
                 const ratio = @as(f32, @floatFromInt(d_cand)) / @as(f32, @floatFromInt(d_ref));
                 const slope_guard: f32 = if (d_cand > d_ref) 1.05 else 1.0;
-                const delta = @max(@as(f32, 0), entry.cell.ms - plain.ms);
-                const ms = plain.ms + delta * ratio * slope_guard;
-                const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
+                const base_ms: f32 = if (d_cand <= d_ref) (plain.latency_base_ms orelse plain.ms) else plain.ms;
+                const delta = @max(@as(f32, 0), entry.cell.ms - base_ms);
+                const ms = base_ms + delta * ratio * slope_guard;
+                const std_dev = @sqrt(plain.variance + entry.variance * ratio * ratio);
                 const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
+                const plain_mean_sigma = plainMeanSigma(plain);
                 const upper = ms + 2 * std_dev;
                 if (!std.math.isFinite(upper)) continue;
                 if (best_same_n == null or upper > best_same_upper) {
@@ -460,45 +474,56 @@ const PlannerPrices = struct {
                         .ms = ms,
                         .variance = std_dev * std_dev,
                         .samples = @min(plain.samples, entry.cell.n),
-                        .mean_upper_ms = ms + 2 * (@sqrt(plain.variance) + mean_dev),
-                    };
-                }
-            } else if (w_cand <= w_ref) {
-                // Cross-concurrency fallback (e.g. c=4 -> c=3): find a matching trusted plain cell at `entry.shape.n`.
-                var plain_m: ?f32 = null;
-                var plain_m_samples: u32 = 0;
-                for (&table.shapes) |*pe| {
-                    if (pe.cell.n == 0 or !Need.trusted.takes(table, pe.cell)) continue;
-                    if (!std.math.isFinite(pe.cell.ms) or pe.cell.ms <= 0) continue;
-                    if (pe.shape.n != entry.shape.n) continue;
-                    const pmeta = pe.metaFor();
-                    if (pmeta.width != 0) continue;
-                    if (pe.shape.kv_format != query.shape.kv_format or pmeta.max_part24 != cand_kv) continue;
-                    if (plain_m == null or pe.cell.ms < plain_m.?) {
-                        plain_m = pe.cell.ms;
-                        plain_m_samples = pe.cell.n;
-                    }
-                }
-                const pm = plain_m orelse continue;
-                const ratio = @as(f32, @floatFromInt(d_cand)) / @as(f32, @floatFromInt(d_ref));
-                const delta = @max(@as(f32, 0), entry.cell.ms - pm);
-                const ms = plain.ms + delta * ratio * 1.05;
-                const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
-                const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
-                const upper = ms + 2 * std_dev;
-                if (!std.math.isFinite(upper)) continue;
-                if (best_cross_n == null or upper > best_cross_upper) {
-                    best_cross_upper = upper;
-                    best_cross_n = .{
-                        .ms = ms,
-                        .variance = std_dev * std_dev,
-                        .samples = @min(@min(plain.samples, entry.cell.n), plain_m_samples),
-                        .mean_upper_ms = ms + 2 * (@sqrt(plain.variance) + mean_dev),
+                        .mean_upper_ms = ms + 2 * @sqrt(plain_mean_sigma * plain_mean_sigma + mean_dev * mean_dev),
                     };
                 }
             }
         }
-        return best_same_n orelse best_cross_n;
+        return best_same_n orelse Planner.crossPrice(table, &query.shape, query.meta, plain);
+    }
+
+    /// The plain tick an unpriced row count prices from (#1662): the size table's own `n`-row tick, else its
+    /// nearest measured sibling's scaled by the row ratio. `basis` says which the planner may refuse a probe on.
+    fn plainFromSize(self: *const PlannerPrices, n: usize) ?struct { price: Planner.Price, basis: prefill_rows.ProbeBasis } {
+        if (self.slots.len == 0) return null;
+        const handle = self.slots[0].model.handle orelse return null;
+        const table = &arch_handle.trunk(handle).spec.group_size_cost;
+        var measured: [group_cost_mod.SIZE_SLOTS]usize = undefined;
+        const n_measured = table.measured(&measured);
+        const basis = prefill_rows.probeBasis(table.tick(n) != null, prefill_rows.siblingRows(n, measured[0..n_measured]) != null);
+        if (basis == .cold) return null;
+        const cell = table.priceFor(n, measured[0..n_measured]) orelse return null;
+        return .{ .price = .{
+            .ms = cell.ms,
+            .variance = cell.variance,
+            .samples = @max(cell.n, Planner.MIN_SAMPLES),
+            .mean_lower_ms = plainMeanLower(cell.ms, cell.variance, cell.mean_weight_sq),
+        }, .basis = basis };
+    }
+
+    /// Own-size measurements alone can support a scaled probe refusal.
+    fn plainOwn(self: *const PlannerPrices, n: usize) ?Planner.Price {
+        if (self.slots.len == 0) return null;
+        const handle = self.slots[0].model.handle orelse return null;
+        const cell = arch_handle.trunk(handle).spec.group_size_cost.tick(n) orelse return null;
+        return .{
+            .ms = cell.ms,
+            .variance = cell.variance,
+            .samples = @max(cell.n, Planner.MIN_SAMPLES),
+            .mean_lower_ms = plainMeanLower(cell.ms, cell.variance, cell.mean_weight_sq),
+        };
+    }
+
+    fn measuredPlain(self: *const PlannerPrices) ?Planner.Price {
+        const zeros: [Planner.MAX_ROWS]u8 = @splat(0);
+        return self.sample(self.slots, zeros[0..self.slots.len], .trusted) orelse self.plainOwn(self.slots.len);
+    }
+
+    fn decisionPlain(self: *const PlannerPrices) ?Planner.Price {
+        if (self.tick_plain) |plain| return plain;
+        if (self.measuredPlain()) |plain| return plain;
+        const spec = &arch_handle.trunk(self.slots[0].model.handle.?).spec;
+        return Planner.drainPlain(&spec.mtp_group_cost, &spec.group_size_cost, &self.geometry);
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
@@ -518,22 +543,27 @@ const PlannerPrices = struct {
                 pn += 1;
             }
         }
-        if (pn == 0) return self.sample(self.slots, widths, .trusted);
+        if (pn == 0) return self.decisionPlain();
         // 1. Direct or pooled recurring measurement of the full group shape (including fused mixed shapes).
         if (self.sample(self.slots, widths, .trusted)) |direct| return direct;
         // 2. Analytical/interpolated fused estimate anchored on measured `plain(n)` + empirical per-draft cost.
         // Mixed shapes (`zn > 0`) only use the fused model when plain riders actually fuse into verify.
         if (zn == 0 or self.fused_plain) {
-            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted)) |plain_all| {
+            if (self.decisionPlain()) |plain_all| {
                 if (self.interpolatedPrice(widths, plain_all)) |interp| return interp;
             }
         }
         // 3. Legacy split fallback (non-fused plain + verify) when full plain(n) is not measured.
         if (zn == 0) return null;
-        const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse return null;
+        const plain = self.sample(zeros[0..zn], zero_widths[0..zn], .trusted) orelse
+            self.plainOwn(zn) orelse return null;
         const spec = self.sample(positive[0..pn], drafts[0..pn], .trusted) orelse return null;
-        const deviation = @sqrt(plain.variance) + @sqrt(spec.variance);
-        return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = if (spec.mean_upper_ms) |bound| plain.ms + 2 * @sqrt(plain.variance) + bound else null, .mean_lower_ms = null };
+        // Independent halves add in quadrature (was a linear sum inflating both
+        // the single-round envelope and the SEM by up to sqrt(2) on c=4 mixes).
+        const deviation = @sqrt(plain.variance + spec.variance);
+        const spec_mean_sigma: f32 = if (spec.mean_upper_ms) |up| @max(@as(f32, 0), up - spec.ms) * 0.5 else @sqrt(@max(@as(f32, 0), spec.variance));
+        const mean_sigma = @sqrt(plainMeanSigma(plain) * plainMeanSigma(plain) + spec_mean_sigma * spec_mean_sigma);
+        return .{ .ms = plain.ms + spec.ms, .variance = deviation * deviation, .samples = @min(plain.samples, spec.samples), .mean_upper_ms = plain.ms + spec.ms + 2 * mean_sigma, .mean_lower_ms = null };
     }
 
     /// A probe round's predicted upper bound. `binding`: it rests on standing prices of both the drafting rows and
@@ -542,6 +572,10 @@ const PlannerPrices = struct {
     const ProbeEstimate = struct { ms: f32, binding: bool };
 
     fn probeEstimate(self: *PlannerPrices, widths: []const u8, plain: Planner.Price) ProbeEstimate {
+        return self.probeEstimateWithBasis(widths, plain, true);
+    }
+
+    fn probeEstimateWithBasis(self: *PlannerPrices, widths: []const u8, plain: Planner.Price, plain_trusted: bool) ProbeEstimate {
         // Direct standing measurement of a fused mixed or uniform shape takes precedence.
         if (self.sample(self.slots, widths, .standing)) |direct| {
             return .{ .ms = upperOf(direct), .binding = true };
@@ -563,15 +597,16 @@ const PlannerPrices = struct {
             }
         }
         // The rows that ride the round at width 0 tick plain beside it when unfused: their own tick's price, else the
-        // whole group's plain tick, which bounds it. A binding refusal requires standing prices on both halves.
+        // whole group's plain tick, which bounds it. A binding refusal requires standing prices on both halves,
+        // and any scaled estimate resting on `plain` binds only when `plain` is own-`n` trusted.
         const standing_ride: ?f32 = if (rn == 0) 0 else if (self.sample(riding[0..rn], zero_widths[0..rn], .standing) orelse
             self.sample(self.slots, zero_widths[0..self.slots.len], .standing)) |v| upperOf(v) else null;
-        if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing)) |ms| return .{ .ms = ms + r, .binding = true };
+        if (standing_ride) |r| if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .standing, plain_trusted)) |ms| return .{ .ms = ms + r, .binding = true };
         if (self.sample(self.slots, widths, .any)) |direct| {
             return .{ .ms = upperOf(direct), .binding = false };
         }
         const ride = if (rn == 0) 0 else upperOf(self.sample(riding[0..rn], zero_widths[0..rn], .any) orelse plain);
-        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any)) |ms| return .{ .ms = ms + ride, .binding = false };
+        if (self.draftingEstimate(drafting[0..dn], drafts[0..dn], plain, .any, true)) |ms| return .{ .ms = ms + ride, .binding = false };
         return .{ .ms = self.probeFallbackEstimate(widths, plain), .binding = false };
     }
 
@@ -581,16 +616,18 @@ const PlannerPrices = struct {
 
     /// The drafting rows' round from the rounds the table holds of them: this shape, a narrower one scaled
     /// above the fixed trunk floor (`plain`), or its halves. Null when it holds none.
-    fn draftingEstimate(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price, need: Need) ?f32 {
+    fn draftingEstimate(self: *PlannerPrices, slots: []const *Slot, widths: []const u8, plain: Planner.Price, need: Need, allow_scaled: bool) ?f32 {
         if (self.sample(slots, widths, need)) |value| return upperOf(value);
-        var widest: u8 = 0;
-        for (widths) |width| widest = @max(widest, width);
-        var lower: [Planner.MAX_ROWS]u8 = undefined;
-        for ([_]u8{ 3, 2, 1 }) |cap| {
-            if (cap >= widest) continue;
-            for (widths, 0..) |width, i| lower[i] = @min(width, cap);
-            if (self.sample(slots, lower[0..widths.len], need)) |value| {
-                return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+        if (allow_scaled) {
+            var widest: u8 = 0;
+            for (widths) |width| widest = @max(widest, width);
+            var lower: [Planner.MAX_ROWS]u8 = undefined;
+            for ([_]u8{ 5, 4, 3, 2, 1 }) |cap| {
+                if (cap >= widest) continue;
+                for (widths, 0..) |width, i| lower[i] = @min(width, cap);
+                if (self.sample(slots, lower[0..widths.len], need)) |value| {
+                    return scaledProbeEstimate(value, widths, lower[0..widths.len], plain);
+                }
             }
         }
         if (slots.len >= 4 and slots.len % 2 == 0) {
@@ -672,16 +709,21 @@ fn planProbe(
     decision: *Planner.Decision,
     comptime source: ProbeSource,
 ) bool {
-    const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
     var candidate: [Planner.MAX_ROWS]u8 = @splat(0);
     var row_probing: [Planner.MAX_ROWS]bool = @splat(false);
     var probing = false;
+    const cur_kv = geometryMaxKv(&prices.geometry, active.len);
     for (active, rows, 0..) |slot, row, i| {
         const gen = slot.decodeState().?;
         // A row that cannot probe (a plain row, a room of 1, a budget under the probe's floor) rides the round plain
         // unless it already won a speculative width from `choose` (preserving calibrated peers when a new slot joins).
         const probed = switch (source) {
-            .calibrate => probeWidthAtRoom(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
+            .calibrate => blk: {
+                const same_cohort = gen.mtp_planner_probes_n == active.len and gen.mtp_planner_probes_kv == cur_kv;
+                // Probe ticks clear the incumbent signature, but retain the width.
+                const previous = if (same_cohort) if (slot.decodingPhase()) |dec| dec.planner_last_width else 0 else 0;
+                break :blk Planner.calibrationWidth(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row, prices.verify_cap / active.len, previous);
+            },
             .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
         };
         if (probed) |w| {
@@ -693,8 +735,11 @@ fn planProbe(
         }
     }
     if (!probing) return false;
-    const plain = prices.price(zero_widths[0..active.len]) orelse return false;
-    const estimate = prices.probeEstimate(candidate[0..active.len], plain);
+    // An unpriced row count still probes using a sibling SizeTable seed, which may never bind a refusal.
+    const own_plain = prices.measuredPlain();
+    const plain = own_plain orelse (if (prices.plainFromSize(active.len)) |seed| seed.price else return false);
+    const plain_trusted = own_plain != null;
+    const estimate = prices.probeEstimateWithBasis(candidate[0..active.len], plain, plain_trusted);
     var latency_limit: f32 = std.math.floatMax(f32);
     for (rows) |row| latency_limit = @min(latency_limit, row.latency_ms);
     if (estimate.binding and estimate.ms > latency_limit) {
@@ -708,7 +753,7 @@ fn planProbe(
                 const step_slice = stepped[0..active.len];
                 if (std.mem.eql(u8, step_slice, decision.widths[0..active.len])) continue;
                 if (prices.sample(active, step_slice, .trusted) != null) continue;
-                const step_est = prices.probeEstimate(step_slice, plain);
+                const step_est = prices.probeEstimateWithBasis(step_slice, plain, plain_trusted);
                 if (step_est.binding and step_est.ms > latency_limit) continue;
                 if (!steppedCandidatePromising(rows, step_slice, plain)) continue;
                 decision.widths = stepped;
@@ -886,6 +931,54 @@ fn plannerGroupSig(active: []const *Slot) u64 {
     return if (sig == 0) 1 else sig;
 }
 
+fn geometryMaxKv(geometry: *const group_cost_mod.GroupShape, n: usize) u8 {
+    var max_kv: u8 = 0;
+    for (geometry.rows[0..n]) |code| max_kv = @max(max_kv, group_cost_mod.GroupShape.part(code, 24));
+    return max_kv;
+}
+
+fn hasDirectSpecSample(prices: *const PlannerPrices, active: []const *Slot, widths: []const u8) bool {
+    if (prices.sample(active, widths, .trusted) != null) return true;
+    if (prices.fused_plain) return false;
+    var pos_slots: [Planner.MAX_ROWS]*Slot = undefined;
+    var pos_widths: [Planner.MAX_ROWS]u8 = undefined;
+    var pn: usize = 0;
+    for (active, widths) |slot, w| {
+        if (w == 0) continue;
+        pos_slots[pn] = slot;
+        pos_widths[pn] = w;
+        pn += 1;
+    }
+    if (pn == 0 or pn == active.len) return false;
+    return prices.sample(pos_slots[0..pn], pos_widths[0..pn], .trusted) != null;
+}
+
+/// Include latency step-downs and the mixed depths selected by per-row acceptance.
+fn hasWideSample(prices: *const PlannerPrices, active: []const *Slot, rows: []const Planner.Row) bool {
+    var widths: [Planner.MAX_ROWS]u8 = @splat(0);
+    var max_cap: u8 = 0;
+    for (rows) |row| max_cap = @max(max_cap, row.cap);
+    for ([_]u8{ 4, 6, 5, 3 }) |depth| {
+        if (depth > max_cap) continue;
+        for (rows, 0..) |row, i| widths[i] = @min(row.cap, depth);
+        if (hasDirectSpecSample(prices, active, widths[0..active.len])) return true;
+    }
+    if (max_cap <= 4 or prices.verify_cap / active.len <= 5) return false;
+    for (rows, 0..) |row, i| {
+        widths[i] = Planner.calibrationWidth(Planner.CALIBRATION_WIDE_START, Planner.PROBE_MIN_ROOM, row, prices.verify_cap / active.len, 0) orelse @min(row.cap, 2);
+    }
+    return hasDirectSpecSample(prices, active, widths[0..active.len]);
+}
+
+fn plannerVerifyRows(positives: []const *Slot) usize {
+    var total: usize = 0;
+    for (positives) |slot| {
+        const w: usize = slot.decodeState().?.mtp_planner_width orelse 1;
+        total += 1 + w;
+    }
+    return total;
+}
+
 fn planTickDecision(prices: *PlannerPrices, active: []*Slot, rows: []const Planner.Row) TickPlan {
     const group_sig = plannerGroupSig(active);
     var incumbent_buf: [Planner.MAX_ROWS]u8 = undefined;
@@ -905,20 +998,60 @@ fn planTickDecision(prices: *PlannerPrices, active: []*Slot, rows: []const Plann
         if (w > 0) any_positive = true;
     }
     const incumbent: ?[]const u8 = if (has_incumbent and any_positive) incumbent_buf[0..active.len] else null;
+    // All candidates share one baseline. Never carry it across ticks or use it to refuse a probe.
+    prices.tick_plain = prices.decisionPlain();
+    defer prices.tick_plain = null;
     var plan: TickPlan = .{ .decision = Planner.chooseWithIncumbent(rows, prices, incumbent) };
+
+    const cur_n: u8 = @intCast(active.len);
+    const cur_kv = geometryMaxKv(&prices.geometry, active.len);
+    var max_chosen: u8 = 0;
+    for (plan.decision.widths[0..active.len]) |w| max_chosen = @max(max_chosen, w);
+    var depth2: [Planner.MAX_ROWS]u8 = @splat(0);
+    var any_wide = false;
+    var any_cohort_changed = false;
+    for (active, rows, 0..) |slot, row, i| {
+        if (row.cap == 0) continue;
+        depth2[i] = @min(@as(u8, 2), row.cap);
+        if (row.cap > 2) any_wide = true;
+        const gen = slot.decodeState().?;
+        const size_changed = gen.mtp_planner_probes_n != 0 and gen.mtp_planner_probes_n != cur_n;
+        const kv_changed = gen.mtp_planner_probes_kv != 0xff and gen.mtp_planner_probes_kv != cur_kv;
+        if (size_changed or kv_changed) any_cohort_changed = true;
+    }
+    const has_narrow = if (any_cohort_changed and max_chosen == 0)
+        hasDirectSpecSample(prices, active, depth2[0..active.len])
+    else
+        true;
+    const has_wide = if (any_cohort_changed and any_wide and max_chosen <= 2)
+        hasWideSample(prices, active, rows)
+    else
+        true;
+
     var probe_rounds: u8 = std.math.maxInt(u8);
-    for (active, rows) |slot, row| if (row.cap > 0) {
-        probe_rounds = @min(probe_rounds, slot.decodeState().?.mtp_planner_probes);
-    };
-    if (!planner_depth_two_reject_logged and probe_rounds >= Planner.CALIBRATION_WIDE_START and Planner.shouldProbe(plan.decision, probe_rounds)) {
-        var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
-        var expected: f32 = 0;
-        for (rows, 0..) |row, i| {
-            depth_two[i] = @min(2, row.cap);
-            expected += row.history.expected(depth_two[i]);
+    for (active, rows) |slot, row| {
+        if (row.cap == 0) continue;
+        const gen = slot.decodeState().?;
+        const size_changed = gen.mtp_planner_probes_n != 0 and gen.mtp_planner_probes_n != cur_n;
+        const kv_changed = gen.mtp_planner_probes_kv != 0xff and gen.mtp_planner_probes_kv != cur_kv;
+        const cohort_changed = size_changed or kv_changed;
+        if (cohort_changed) {
+            gen.mtp_planner_probes = Planner.probesForCohort(
+                gen.mtp_planner_probes,
+                true,
+                max_chosen,
+                has_narrow,
+                any_wide,
+                has_wide,
+            );
         }
+        probe_rounds = @min(probe_rounds, gen.mtp_planner_probes);
+    }
+    if (!planner_depth_two_reject_logged and plan.decision.plain_rate > 0 and probe_rounds != std.math.maxInt(u8) and probe_rounds >= Planner.CALIBRATION_WIDE_START and Planner.shouldProbe(plan.decision, Planner.CALIBRATION_DONE)) {
+        var expected: f32 = 0;
+        for (rows, 0..) |row, i| expected += row.history.expected(depth2[i]);
         planner_depth_two_reject_logged = true;
-        log.info("[mtp-planner] depth-two rejected price={any} expected_tokens={d:.2} plain_rate={d:.1}\n", .{ prices.price(depth_two[0..active.len]), expected, plan.decision.plain_rate });
+        log.info("[mtp-planner] depth-two rejected price={any} expected_tokens={d:.2} plain_rate={d:.1}\n", .{ prices.price(depth2[0..active.len]), expected, plan.decision.plain_rate });
     }
     if (Planner.shouldProbe(plan.decision, probe_rounds)) {
         plan.probe = planProbe(prices, active, rows, &plan.decision, .calibrate);
@@ -926,6 +1059,13 @@ fn planTickDecision(prices: *PlannerPrices, active: []*Slot, rows: []const Plann
     if (!plan.probe and Planner.shouldProbe(plan.decision, Planner.CALIBRATION_DONE) and planProbe(prices, active, rows, &plan.decision, .recovery)) {
         plan.probe = true;
         plan.recovering = true;
+    }
+    // planProbe needs the previous cohort to distinguish entry from continuation.
+    for (active, rows) |slot, row| {
+        if (row.cap == 0) continue;
+        const gen = slot.decodeState().?;
+        gen.mtp_planner_probes_n = cur_n;
+        gen.mtp_planner_probes_kv = cur_kv;
     }
     return plan;
 }
@@ -970,6 +1110,10 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
             dec.mtp_plain_tick = row.cap > 0;
         }
         log.info("[mtp-planner] rows={d} action=drain\n", .{active.len});
+        timeline.registerMainThread();
+        const drain_n: u16 = @intCast(@min(active.len, std.math.maxInt(u16)));
+        const prev_pp = mlx.engine.setPassPhase(.{ .kind = .decode, .active_slots = drain_n, .total_rows = drain_n });
+        defer _ = mlx.engine.setPassPhase(prev_pp);
         try runBatchedDecodeTick(sch, active);
         return true;
     }
@@ -999,6 +1143,8 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         slot.decodeState().?.mtp_planner_owned = true;
     };
     var prices = PlannerPrices.init(active);
+    const xfm = arch_handle.trunk(active[0].model.handle.?);
+    prices.verify_cap = if (sched.rowCap(&xfm.config)) |rc| @intCast(rc) else 0;
     const planned = planTickDecision(&prices, active, rows[0..active.len]);
     var decision = planned.decision;
     var probe = planned.probe;
@@ -1062,14 +1208,40 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         };
         log.atLevel(level, "[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
     }
+    timeline.registerMainThread();
+    const verify_rows_usize = plannerVerifyRows(positives[0..pn]);
     if (pn > 0 and zn > 0 and canFusePlainWithVerify(arch_handle.trunk(active[0].model.handle.?), positives[0..pn], plains[0..zn])) {
         for (plains[0..zn]) |slot| slot.setMtpPlainTick(false);
+        const prev_pp = mlx.engine.setPassPhase(.{
+            .kind = .decode_verify_mixed,
+            .active_slots = @intCast(@min(pn + zn, std.math.maxInt(u16))),
+            .total_rows = @intCast(@min(verify_rows_usize + zn, std.math.maxInt(u16))),
+            .verify_rows = @intCast(@min(verify_rows_usize, std.math.maxInt(u16))),
+        });
+        defer _ = mlx.engine.setPassPhase(prev_pp);
         try runBatchedMtpHeadTick(sch, positives[0..pn], plains[0..zn]);
     } else {
         if (pn > 0) {
+            const verify_rows: u16 = @intCast(@min(verify_rows_usize, std.math.maxInt(u16)));
+            const prev_pp = mlx.engine.setPassPhase(.{
+                .kind = .mtp_verify,
+                .active_slots = @intCast(@min(pn, std.math.maxInt(u16))),
+                .total_rows = verify_rows,
+                .verify_rows = verify_rows,
+            });
+            defer _ = mlx.engine.setPassPhase(prev_pp);
             try runBatchedMtpHeadTick(sch, positives[0..pn], &.{});
         }
-        if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
+        if (zn > 0) {
+            const plain_n: u16 = @intCast(@min(zn, std.math.maxInt(u16)));
+            const prev_pp = mlx.engine.setPassPhase(.{
+                .kind = .decode,
+                .active_slots = plain_n,
+                .total_rows = plain_n,
+            });
+            defer _ = mlx.engine.setPassPhase(prev_pp);
+            try runBatchedDecodeTick(sch, plains[0..zn]);
+        }
     }
     return true;
 }
@@ -1238,9 +1410,48 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
         }
 
         const chain_lap = mtp_policy.SubLap.start(mtp_policy.mtpTraceOn(), live[0].io);
-        mtp_round.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| return failRows(live[0..n], e);
-        // Dispatched before the verify build so the chain's GPU time covers the build.
-        mtp_round.mtpChainDispatchBatched(chains[0..n]) catch |e| return failRows(live[0..n], e);
+        {
+            const draft_n: u16 = @intCast(@min(n, std.math.maxInt(u16)));
+            const prev_draft_pp = mlx.engine.setPassPhase(.{
+                .kind = .mtp_draft,
+                .active_slots = draft_n,
+                .total_rows = draft_n,
+            });
+            defer _ = mlx.engine.setPassPhase(prev_draft_pp);
+            mtp_round.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| return failRows(live[0..n], e);
+            // Dispatched before the verify build so the chain's GPU time covers the build.
+            mtp_round.mtpChainDispatchBatched(chains[0..n]) catch |e| return failRows(live[0..n], e);
+            // Overlap SSD PLE row pre-warming for already-known tokens (`t1` + lookup drafts + plain riders)
+            // behind the in-flight GPU `mtp_draft` pass.
+            {
+                var warm_ctxs: [MAX_BATCH_GROUP]*trunk.ForwardCtx = undefined;
+                var warm_tok_buf: [MAX_BATCH_GROUP][17]u32 = undefined;
+                var warm_toks: [MAX_BATCH_GROUP][]const u32 = undefined;
+                var wn: usize = 0;
+                for (0..n) |wi| {
+                    if (wn >= MAX_BATCH_GROUP) break;
+                    warm_ctxs[wn] = &gens[wi].ctx;
+                    warm_tok_buf[wn][0] = chains[wi].t1;
+                    var tlen: usize = 1;
+                    if (chains[wi].lookup and chains[wi].m > 0) {
+                        const take = @min(@as(usize, chains[wi].m), @min(chains[wi].drafts.len, warm_tok_buf[wn].len - 1));
+                        @memcpy(warm_tok_buf[wn][1..][0..take], chains[wi].drafts[0..take]);
+                        tlen += take;
+                    }
+                    warm_toks[wn] = warm_tok_buf[wn][0..tlen];
+                    wn += 1;
+                }
+                for (plain_riders) |pslot| {
+                    if (wn >= MAX_BATCH_GROUP) break;
+                    const pgen = pslot.decodeState() orelse continue;
+                    warm_ctxs[wn] = &pgen.ctx;
+                    warm_tok_buf[wn][0] = pgen.next_token_id;
+                    warm_toks[wn] = warm_tok_buf[wn][0..1];
+                    wn += 1;
+                }
+                if (wn > 0) arch_handle.warmDraftTokens(cost_xfm, warm_ctxs[0..wn], warm_toks[0..wn]);
+            }
+        }
         if (chain_lap.read()) |chain_ns| {
             for (gens[0..n]) |gen| mtp_policy.mtpTraceSub(gen, .chain, chain_ns);
         }
@@ -1288,10 +1499,38 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
         gen.ctx.enable_thinking = slot.enable_thinking;
     }
     var sts: [MAX_BATCH_GROUP]*mtp_round.MtpRoundState = undefined;
-    for (states[0..vn], 0..) |*st, i| sts[i] = st;
-    if (mtp_round.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
-        mtp_round.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| return failRows(vlive[0..vn], e);
-    } else |e| return failRows(vlive[0..vn], e);
+    var v_total: usize = 0;
+    var v_verify: usize = 0;
+    var has_plain_rider = false;
+    var has_spec_row = false;
+    for (states[0..vn], 0..) |*st, i| {
+        sts[i] = st;
+        v_total += st.verify_len;
+        if (st.plain_rider) {
+            has_plain_rider = true;
+        } else {
+            has_spec_row = true;
+            v_verify += st.verify_len;
+        }
+    }
+    {
+        const verify_kind: mlx.engine.PassPhase.Kind = if (has_spec_row and has_plain_rider)
+            .decode_verify_mixed
+        else if (has_spec_row)
+            .mtp_verify
+        else
+            .decode;
+        const prev_v_pp = mlx.engine.setPassPhase(.{
+            .kind = verify_kind,
+            .active_slots = @intCast(@min(vn, std.math.maxInt(u16))),
+            .total_rows = @intCast(@min(v_total, std.math.maxInt(u16))),
+            .verify_rows = @intCast(@min(v_verify, std.math.maxInt(u16))),
+        });
+        defer _ = mlx.engine.setPassPhase(prev_v_pp);
+        if (mtp_round.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
+            mtp_round.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| return failRows(vlive[0..vn], e);
+        } else |e| return failRows(vlive[0..vn], e);
+    }
     var skip_observe = any_lookup;
     for (states[0..vn], vgens[0..vn]) |st, gen| {
         if (!st.plain_rider and gen.mtp_lookup.after_lookup) skip_observe = true;
@@ -1395,14 +1634,17 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         key.padding += @intCast(st.verify_len - (1 + chain.m));
     }
     const ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
+    // An all-plain round is a plain tick of its row count: fold it into the row-count-only table an unpriced
+    // burst prices its group-size calibration from (#1662).
+    if (probe_n == 0) _ = xfm.spec.group_size_cost.observe(live.len, ms, xfm.spec.mtp_group_cost.shape_seq);
     recordRound(&xfm.spec.mtp_group_cost, key, ms, emitted[0..live.len], probe_rows[0..probe_n]);
     // The model's pool takes every grouped round (warm-up requests excluded), so a request the planner takes over
     // starts from what the model measured.
     const pool = &xfm.spec.mtp_pooled_acceptance;
     for (live, states) |slot, st| {
         if (st.plain_rider or slot.decodeState().?.completion_tokens == 0) continue;
-        // `retained` counts the row's own next token too.
-        pool.observe(st.chain.n_drafted, st.retained -| 1);
+        // `retained` includes the anchor token; only the `m` verified drafts count as observed trials.
+        pool.observe(st.chain.m, st.retained -| 1);
     }
 }
 
@@ -1815,14 +2057,16 @@ test "cold grouped depths one and two use a bounded two-tick bootstrap and wider
 const ProbeRows = struct {
     xfm: Trunk = undefined,
     model: LoadedModel = undefined,
-    storage: [4]Slot = undefined,
-    slots: [4]*Slot = undefined,
+    storage: [8]Slot = undefined,
+    slots: [8]*Slot = undefined,
 
     fn init(self: *ProbeRows) void {
         self.xfm.spec = .{ .round_cost = .{ .layout = .long } };
         self.model.handle = arch_handle.fixtureHandle(&self.xfm);
         var gen: Generator = undefined;
         gen.mtp_planner_probes = 0;
+        gen.mtp_planner_probes_n = 0;
+        gen.mtp_planner_probes_kv = 0xff;
         gen.mtp_planner_probe = false;
         gen.mtp_planner_recovering = false;
         gen.mtp_planner_recovery = .{};
@@ -1842,6 +2086,14 @@ const ProbeRows = struct {
         var geometry = group_cost_mod.GroupShape{ .n = @intCast(n), .kv_format = 8, .head_format = 8 };
         @memset(geometry.rows[0..n], group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, history, 1));
         return .{ .slots = self.slots[0..n], .geometry = geometry };
+    }
+
+    fn measure(self: *ProbeRows, n: usize, width: u8, ms: f32) void {
+        const group = self.prices(n, 2);
+        const widths: [8]u8 = @splat(width);
+        const emitted: [8]u32 = @splat(1);
+        const key = group.keyFor(group.slots, widths[0..n]);
+        for (0..Planner.MIN_SAMPLES) |_| _ = self.xfm.spec.mtp_group_cost.observeShape(key, ms, emitted[0..n], .round);
     }
 
     fn probes(self: *ProbeRows, row: usize) *u8 {
@@ -2524,8 +2776,9 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
     {
         const scope = exl3.device.forceMatrix(true);
         defer scope.end();
-        // Cooler NAX rowCap=32, 4 slots, planned m=2 (8 rows -> 20 slack): fair_drafts = 32/4 - 1 = 7.
-        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
+        // Cooler NAX rowCap=64: 8 slots -> fair_drafts = 64/8 - 1 = 7; 4 slots clamps at MAX_DEPTH (8).
+        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 8, 0, 40));
+        try testing.expectEqual(@as(u32, 8), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
         // Solo (n=1): full lookup cap (8).
         try testing.expectEqual(@as(u32, 8), groupLookupDraftMax(&xfm, &gen, 2, 1, 0, 29));
         // Calibration probe active -> 0 (never skip calibration probes).
@@ -2941,4 +3194,599 @@ test "PlannerPrices.probeEstimate: cold head history prices from warm pool and o
     xfm.spec.mtp_group_cost.shape_seq +%= group_cost_mod.RESEED_GAP + 1;
     const est_stale = prices.probeEstimate(&.{ 1, 1, 1, 1 }, plain);
     try testing.expect(!est_stale.binding);
+}
+
+test "PlannerPrices.price: ignores sibling extrapolation in Planner.choose, propagates own-n variance, and keeps sibling probe estimates non-binding" {
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slots_storage: [8]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
+    var slots: [8]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        slot.bindCtxForTest();
+        slot.model = &model;
+        var gen: Generator = undefined;
+        gen.max_tokens = 256;
+        gen.completion_tokens = 10;
+        gen.mtp_planner_probes = Planner.CALIBRATION_WIDE_START;
+        gen.mtp_planner_probes_n = 0;
+        gen.mtp_planner_probes_kv = 0xff;
+        gen.mtp_planner_recovery = .{};
+        _ = slot.installDecodeState(gen);
+        slots[i] = slot;
+    }
+
+    // Only 2-row plain is measured (20 ms); 8-row plain has not been measured yet.
+    for (1..4) |clk| _ = xfm.spec.group_size_cost.observe(2, 20.0, @intCast(clk));
+    try testing.expect(xfm.spec.group_size_cost.tick(8) == null);
+
+    var spec8 = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
+    @memset(spec8.rows[0..8], group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 2, 1));
+    for (0..Planner.MIN_SAMPLES) |_| {
+        _ = xfm.spec.mtp_group_cost.observeShape(spec8, 35.0, &.{ 2, 2, 2, 2, 1, 1, 1, 1 }, .round);
+    }
+
+    var geom = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
+    @memset(geom.rows[0..8], group_cost_mod.GroupShape.row(0, 0, 0, 2, 1, 2, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geom };
+
+    var hist: Planner.History = .{};
+    for (0..10) |_| hist.observe(2, 1);
+    var rows: [8]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 50.0 });
+
+    // Without an own-8 plain tick, `Planner.choose` stays plain rather than committing on a 4x sibling seed.
+    const decision = Planner.choose(&rows, &prices);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, decision.widths[0..8]);
+
+    // `planProbe` still probes on the sibling seed and must not binding-refuse a width-4 probe scaled from
+    // standing width-2 (35 ms) against the 80 ms sibling seed when latency_ms is 50 ms.
+    var probe_dec = decision;
+    try testing.expect(planProbe(&prices, &slots, &rows, &probe_dec, .calibrate));
+    try testing.expectEqualSlices(u8, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, probe_dec.widths[0..8]);
+    try testing.expectEqual(Planner.CALIBRATION_WIDE_START, slots[0].decodeState().?.mtp_planner_probes);
+
+    // Once own-8 plain is measured with non-zero variance, `price` returns it with variance intact
+    // and an SEM-tightened `mean_lower_ms` (matching `Table.sample`, not a full 2*sigma sample bound).
+    _ = xfm.spec.group_size_cost.observe(8, 28.0, 4);
+    _ = xfm.spec.group_size_cost.observe(8, 30.0, 5);
+    _ = xfm.spec.group_size_cost.observe(8, 32.0, 6);
+    const own_cell = xfm.spec.group_size_cost.tick(8).?;
+    const own_plain = prices.price(&.{ 0, 0, 0, 0, 0, 0, 0, 0 }).?;
+    try testing.expect(own_plain.variance > 0);
+    try testing.expectEqual(own_cell.variance, own_plain.variance);
+    const want_lower = own_cell.ms - 2 * @sqrt(own_cell.variance * own_cell.mean_weight_sq);
+    try testing.expectApproxEqAbs(want_lower, own_plain.mean_lower_ms.?, 1e-4);
+    try testing.expect(own_plain.mean_lower_ms.? > own_cell.ms - 2 * @sqrt(own_cell.variance));
+    // Interpolated price uses `plain`'s SEM (via `mean_lower_ms`) rather than raw single-sample stddev.
+    const interp = prices.interpolatedPrice(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, own_plain).?;
+    const raw_upper = interp.ms + 2 * @sqrt(own_plain.variance);
+    try testing.expect(interp.mean_upper_ms.? < raw_upper);
+}
+
+test "observeGroupRound records only verified chain.m depths in mtp_pooled_acceptance" {
+    const drafter_arch = @import("arch/drafter.zig");
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    const head_ref: generate_mod.MtpHeadRef = if (comptime drafter_arch.Drafter.has("qwen4"))
+        generate_mod.MtpHeadRef.of("qwen4", &xfm)
+    else if (comptime drafter_arch.Drafter.has("dsv41"))
+        generate_mod.MtpHeadRef.of("dsv41", &xfm)
+    else if (comptime drafter_arch.Drafter.has("hy4flash"))
+        generate_mod.MtpHeadRef.of("hy4flash", &xfm)
+    else if (comptime drafter_arch.Drafter.has("step5"))
+        generate_mod.MtpHeadRef.of("step5", &xfm)
+    else
+        return error.SkipZigTest;
+
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.state = .decoding;
+    slot.ensureDecoding().planner_price_transition = false;
+    slot.ensureDecoding().planner_plain_transition = false;
+
+    var gen: Generator = undefined;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.completion_tokens = 10;
+    gen.mtp = head_ref;
+    gen.sampling = .{ .temperature = 0 };
+    gen.mtp_planner_probe = false;
+    gen.mtp_planner_recovering = false;
+    gen.mtp_planner_recovery = .{};
+    gen.mtp_planner_probes = 0;
+    _ = slot.installDecodeState(gen);
+
+    var st: mtp_round.MtpRoundState = undefined;
+    st.plain_rider = false;
+    st.retained = 3; // anchor token + 2 accepted verified drafts
+    st.verify_len = 3;
+    st.moe_seq_offset_snap = 100;
+    st.chain = undefined;
+    st.chain.lookup = false;
+    st.chain.m = 2;
+    st.chain.n_drafted = 4;
+    st.chain.off0 = 100;
+    st.chain.head_input_rows = 2;
+    st.chain.plan = .{ .m_lo = 2, .m_hi = 4, .tau_ln = 0, .width_trial = false };
+    st.chain.conf_arrs = null;
+    st.chain.q_probs = null;
+
+    var sw = io_util.Stopwatch.init(testing.io);
+    while (sw.read() == 0) {}
+    var live = [_]*Slot{&slot};
+    const states = [_]mtp_round.MtpRoundState{st};
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[0]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[0]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.trials[1]);
+    try testing.expectEqual(@as(u16, 1), xfm.spec.mtp_pooled_acceptance.accepted[1]);
+    try testing.expectEqual(@as(u16, 0), xfm.spec.mtp_pooled_acceptance.trials[2]);
+    try testing.expectEqual(@as(u16, 0), xfm.spec.mtp_pooled_acceptance.trials[3]);
+}
+
+test "4->3 group shrink after CALIBRATION_DONE calibrates rows=3 and engages MTP instead of deadlocking plain" {
+    const saved_block_logged = planner_calibration_block_logged;
+    const saved_d2_logged = planner_depth_two_reject_logged;
+    defer {
+        planner_calibration_block_logged = saved_block_logged;
+        planner_depth_two_reject_logged = saved_d2_logged;
+    }
+    planner_depth_two_reject_logged = false;
+
+    var r: ProbeRows = .{};
+    r.init();
+    const table = &r.xfm.spec.mtp_group_cost;
+    const size_table = &r.xfm.spec.group_size_cost;
+
+    var hist: Planner.History = .{};
+    for (0..12) |_| hist.observe(4, 3);
+    const rows4: [4]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 250 });
+    const rows3: [3]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 250 });
+
+    // 1. Calibrate and settle rows=4 at kv=2 (`probes == CALIBRATION_DONE` on all 4 slots).
+    var prices4 = r.prices(4, 2);
+    for (0..3) |k| {
+        _ = size_table.observe(4, 58.0, @intCast(k + 1));
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 0, 0, 0, 0 }), 58.0, &.{ 1, 1, 1, 1 }, .round);
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 2, 2, 2, 2 }), 110.0, &.{ 3, 3, 3, 3 }, .round);
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 4, 4, 4, 4 }), 150.0, &.{ 4, 4, 4, 4 }, .round);
+    }
+    for (0..4) |i| r.probes(i).* = Planner.CALIBRATION_DONE;
+    const p4 = planTickDecision(&prices4, r.slots[0..4], &rows4);
+    try testing.expect(!p4.probe);
+    try testing.expect(p4.decision.widths[0] > 0);
+    for (0..4) |i| try testing.expectEqual(@as(u8, 4), r.slots[i].decodeState().?.mtp_planner_probes_n);
+
+    // 2. Slot 3 finishes: surviving 3 slots transition 4 -> 3 with NO rows=3 entries yet.
+    //    (Use kv=3 for rows=3 so cross-n interpolation from kv=2 cannot mask probe exhaustion.)
+    var geom3 = group_cost_mod.GroupShape{ .n = 3, .kv_format = 8, .head_format = 8 };
+    @memset(geom3.rows[0..3], group_cost_mod.GroupShape.row(1, 1, 1, 3, 1, 2, 1));
+    var prices3 = PlannerPrices{ .slots = r.slots[0..3], .geometry = geom3 };
+
+    const first3 = planTickDecision(&prices3, r.slots[0..3], &rows3);
+    // Must reset probes for n=3 and immediately launch stage-1 calibration probe via plainFromSize(3),
+    // without falsely logging `depth-two rejected`.
+    try testing.expect(first3.probe);
+    try testing.expect(!first3.recovering);
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 2 }, first3.decision.widths[0..3]);
+    try testing.expect(!planner_depth_two_reject_logged);
+    for (0..3) |i| {
+        try testing.expectEqual(@as(u8, 0), r.probes(i).*);
+        try testing.expectEqual(@as(u8, 3), r.slots[i].decodeState().?.mtp_planner_probes_n);
+        try testing.expectEqual(@as(u8, 3), r.slots[i].decodeState().?.mtp_planner_probes_kv);
+    }
+
+    // 3. Fold 3 stage-1 probe rounds of {2,2,2} (plain(3) still unmeasured) -> stage-2 probes {4,4,4}.
+    for (0..3) |_| {
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 2, 2, 2 }), 88.0, &.{ 3, 3, 3 }, .round);
+        for (0..3) |i| r.probes(i).* += 1;
+    }
+    const wide3 = planTickDecision(&prices3, r.slots[0..3], &rows3);
+    try testing.expect(wide3.probe);
+    try testing.expectEqualSlices(u8, &.{ 4, 4, 4 }, wide3.decision.widths[0..3]);
+    try testing.expect(!planner_depth_two_reject_logged);
+
+    // 4. Fold 3 stage-2 probe rounds of {4,4,4} + 3 plain(3) ticks -> choose() engages MTP!
+    for (0..3) |k| {
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 4, 4, 4 }), 112.0, &.{ 4, 4, 4 }, .round);
+        _ = size_table.observe(3, 46.0, @intCast(k + 10));
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 0, 0, 0 }), 46.0, &.{ 1, 1, 1 }, .round);
+        for (0..3) |i| r.probes(i).* += 1;
+    }
+    const steady3 = planTickDecision(&prices3, r.slots[0..3], &rows3);
+    try testing.expect(!steady3.probe);
+    try testing.expectEqualSlices(u8, &.{ 4, 4, 4 }, steady3.decision.widths[0..3]);
+}
+
+test "2->1 group shrink after CALIBRATION_DONE calibrates rows=1 instead of deadlocking in plain decode" {
+    const saved_block_logged = planner_calibration_block_logged;
+    const saved_d2_logged = planner_depth_two_reject_logged;
+    defer {
+        planner_calibration_block_logged = saved_block_logged;
+        planner_depth_two_reject_logged = saved_d2_logged;
+    }
+    var r: ProbeRows = .{};
+    r.init();
+    const table = &r.xfm.spec.mtp_group_cost;
+    const size_table = &r.xfm.spec.group_size_cost;
+
+    var hist: Planner.History = .{};
+    for (0..12) |_| hist.observe(4, 3);
+    const rows2: [2]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 250 });
+    const rows1: [1]Planner.Row = .{.{ .history = &hist, .cap = 4, .latency_ms = 250 }};
+
+    // Calibrate rows=2 at kv=4 (slot 1 is longer than slot 0).
+    var geom2 = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    geom2.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 1, 1, 2, 1);
+    geom2.rows[1] = group_cost_mod.GroupShape.row(1, 1, 1, 4, 4, 2, 1);
+    var prices2 = PlannerPrices{ .slots = r.slots[0..2], .geometry = geom2 };
+    for (0..3) |k| {
+        _ = size_table.observe(2, 34.0, @intCast(k + 1));
+        _ = table.observeShape(prices2.keyFor(r.slots[0..2], &.{ 0, 0 }), 34.0, &.{ 1, 1 }, .round);
+        _ = table.observeShape(prices2.keyFor(r.slots[0..2], &.{ 2, 2 }), 58.0, &.{ 3, 3 }, .round);
+        _ = table.observeShape(prices2.keyFor(r.slots[0..2], &.{ 4, 4 }), 76.0, &.{ 4, 4 }, .round);
+    }
+    for (0..2) |i| r.probes(i).* = Planner.CALIBRATION_DONE;
+    const p2 = planTickDecision(&prices2, r.slots[0..2], &rows2);
+    try testing.expect(!p2.probe);
+    try testing.expectEqual(@as(u8, 2), r.slots[0].decodeState().?.mtp_planner_probes_n);
+    try testing.expectEqual(@as(u8, 4), r.slots[0].decodeState().?.mtp_planner_probes_kv);
+
+    // Slot 1 finishes: slot 0 runs alone at rows=1, kv=1 (neither plain(1) nor spec(1) measured yet).
+    var geom1 = group_cost_mod.GroupShape{ .n = 1, .kv_format = 8, .head_format = 8 };
+    geom1.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 1, 1, 2, 1);
+    var prices1 = PlannerPrices{ .slots = r.slots[0..1], .geometry = geom1 };
+
+    const first1 = planTickDecision(&prices1, r.slots[0..1], &rows1);
+    try testing.expect(first1.probe);
+    try testing.expect(!first1.recovering);
+    try testing.expectEqualSlices(u8, &.{2}, first1.decision.widths[0..1]);
+    try testing.expectEqual(@as(u8, 0), r.probes(0).*);
+    try testing.expectEqual(@as(u8, 1), r.slots[0].decodeState().?.mtp_planner_probes_n);
+    try testing.expectEqual(@as(u8, 1), r.slots[0].decodeState().?.mtp_planner_probes_kv);
+
+    // Fold 3 stage-1 rounds of {2} (plain(1) still unmeasured) -> stage-2 probes {4}.
+    for (0..3) |_| {
+        _ = table.observeShape(prices1.keyFor(r.slots[0..1], &.{2}), 36.0, &.{3}, .round);
+        r.probes(0).* += 1;
+    }
+    const stage2 = planTickDecision(&prices1, r.slots[0..1], &rows1);
+    try testing.expect(stage2.probe);
+    try testing.expectEqualSlices(u8, &.{4}, stage2.decision.widths[0..1]);
+
+    // Fold 3 stage-2 rounds of {4} + 3 plain(1) ticks -> choose() selects MTP at rows=1.
+    for (0..3) |k| {
+        _ = table.observeShape(prices1.keyFor(r.slots[0..1], &.{4}), 46.0, &.{4}, .round);
+        _ = size_table.observe(1, 22.0, @intCast(k + 10));
+        _ = table.observeShape(prices1.keyFor(r.slots[0..1], &.{0}), 22.0, &.{1}, .round);
+        r.probes(0).* += 1;
+    }
+    const steady1 = planTickDecision(&prices1, r.slots[0..1], &rows1);
+    try testing.expect(!steady1.probe);
+    try testing.expectEqualSlices(u8, &.{3}, steady1.decision.widths[0..1]);
+    try testing.expect(steady1.decision.rate > steady1.decision.plain_rate);
+}
+
+test "cohort transitions never infinite-probe an already measured unprofitable or standing-refused group size" {
+    const saved_block_logged = planner_calibration_block_logged;
+    const saved_d2_logged = planner_depth_two_reject_logged;
+    defer {
+        planner_calibration_block_logged = saved_block_logged;
+        planner_depth_two_reject_logged = saved_d2_logged;
+    }
+    var r: ProbeRows = .{};
+    r.init();
+    const table = &r.xfm.spec.mtp_group_cost;
+
+    var low_hist: Planner.History = .{};
+    for (0..20) |_| low_hist.observe(4, 0);
+    const rows4: [4]Planner.Row = @splat(.{ .history = &low_hist, .cap = 4, .latency_ms = 100 });
+    const rows3: [3]Planner.Row = @splat(.{ .history = &low_hist, .cap = 4, .latency_ms = 100 });
+
+    var prices4 = r.prices(4, 2);
+    var prices3 = r.prices(3, 2);
+
+    // 1. Already measured and unprofitable at rows=3 ({2,2,2} and {4,4,4} both trusted, 0% acceptance).
+    for (0..3) |_| {
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 0, 0, 0, 0 }), 30.0, &.{ 1, 1, 1, 1 }, .round);
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 2, 2, 2, 2 }), 70.0, &.{ 1, 1, 1, 1 }, .round);
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 4, 4, 4, 4 }), 95.0, &.{ 1, 1, 1, 1 }, .round);
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 0, 0, 0 }), 25.0, &.{ 1, 1, 1 }, .round);
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 2, 2, 2 }), 60.0, &.{ 1, 1, 1 }, .round);
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 4, 4, 4 }), 85.0, &.{ 1, 1, 1 }, .round);
+    }
+    for (0..4) |i| {
+        r.probes(i).* = Planner.CALIBRATION_DONE;
+        r.slots[i].decodeState().?.mtp_planner_probes_n = 4;
+        r.slots[i].decodeState().?.mtp_planner_probes_kv = 2;
+        r.slots[i].decodeState().?.completion_tokens = 10;
+    }
+
+    // Oscillating 4 -> 3 -> 4 -> 3 must launch ZERO probes.
+    for (0..3) |_| {
+        const d3 = planTickDecision(&prices3, r.slots[0..3], &rows3);
+        try testing.expect(!d3.probe);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, d3.decision.widths[0..3]);
+        for (0..3) |i| try testing.expectEqual(Planner.CALIBRATION_DONE, r.probes(i).*);
+
+        const d4 = planTickDecision(&prices4, r.slots[0..4], &rows4);
+        try testing.expect(!d4.probe);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, d4.decision.widths[0..4]);
+    }
+
+    // 2. Standing-refused at rows=3 ({2,2,2} = 130 ms > 100 ms latency_ms; {4,4,4} never measured).
+    table.* = .{};
+    for (0..3) |_| {
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 0, 0, 0 }), 25.0, &.{ 1, 1, 1 }, .round);
+        _ = table.observeShape(prices3.keyFor(r.slots[0..3], &.{ 2, 2, 2 }), 130.0, &.{ 3, 3, 3 }, .round);
+    }
+    for (0..3) |i| {
+        r.probes(i).* = Planner.CALIBRATION_DONE;
+        r.slots[i].decodeState().?.mtp_planner_probes_n = 4;
+        r.slots[i].decodeState().?.mtp_planner_probes_kv = 2;
+    }
+    const refused1 = planTickDecision(&prices3, r.slots[0..3], &rows3);
+    try testing.expect(!refused1.probe);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, refused1.decision.widths[0..3]);
+    for (0..3) |i| {
+        try testing.expectEqual(Planner.CALIBRATION_DONE, r.probes(i).*);
+        try testing.expectEqual(@as(u8, 3), r.slots[i].decodeState().?.mtp_planner_probes_n);
+    }
+    // Subsequent tick at rows=3 stays quiet with zero probes.
+    const refused2 = planTickDecision(&prices3, r.slots[0..3], &rows3);
+    try testing.expect(!refused2.probe);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, refused2.decision.widths[0..3]);
+}
+
+test "same-n KV bucket crossing and growing group transitions re-calibrate unmeasured cohorts" {
+    const saved_block_logged = planner_calibration_block_logged;
+    const saved_d2_logged = planner_depth_two_reject_logged;
+    defer {
+        planner_calibration_block_logged = saved_block_logged;
+        planner_depth_two_reject_logged = saved_d2_logged;
+    }
+    var r: ProbeRows = .{};
+    r.init();
+    const table = &r.xfm.spec.mtp_group_cost;
+    const size_table = &r.xfm.spec.group_size_cost;
+
+    var hist: Planner.History = .{};
+    for (0..12) |_| hist.observe(4, 3);
+    const rows2: [2]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 250 });
+    const rows4: [4]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 250 });
+
+    // 1. Growing group 2 -> 4: slots 0..1 finished calibration at n=2, slots 2..3 join at n=4 (unmeasured).
+    var prices2 = r.prices(2, 2);
+    for (0..3) |k| {
+        _ = size_table.observe(2, 34.0, @intCast(k + 1));
+        _ = table.observeShape(prices2.keyFor(r.slots[0..2], &.{ 0, 0 }), 34.0, &.{ 1, 1 }, .round);
+        _ = table.observeShape(prices2.keyFor(r.slots[0..2], &.{ 2, 2 }), 58.0, &.{ 3, 3 }, .round);
+    }
+    for (0..2) |i| r.probes(i).* = Planner.CALIBRATION_DONE;
+    _ = planTickDecision(&prices2, r.slots[0..2], &rows2);
+    try testing.expectEqual(@as(u8, 2), r.slots[0].decodeState().?.mtp_planner_probes_n);
+
+    var prices4 = r.prices(4, 2);
+    for (2..4) |i| r.probes(i).* = Planner.CALIBRATION_DONE;
+    r.slots[2].decodeState().?.mtp_planner_probes_n = 2;
+    r.slots[3].decodeState().?.mtp_planner_probes_n = 2;
+    const grown = planTickDecision(&prices4, r.slots[0..4], &rows4);
+    try testing.expect(grown.probe);
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 2, 2 }, grown.decision.widths[0..4]);
+    for (0..4) |i| {
+        try testing.expectEqual(@as(u8, 0), r.probes(i).*);
+        try testing.expectEqual(@as(u8, 4), r.slots[i].decodeState().?.mtp_planner_probes_n);
+    }
+
+    // 2. Same-n KV bucket crossing: n=4 calibrated at kv=2, then advances to kv=3 (unmeasured spec).
+    for (0..3) |k| {
+        _ = size_table.observe(4, 58.0, @intCast(k + 10));
+        _ = table.observeShape(prices4.keyFor(r.slots[0..4], &.{ 2, 2, 2, 2 }), 110.0, &.{ 3, 3, 3, 3 }, .round);
+    }
+    for (0..4) |i| {
+        r.probes(i).* = Planner.CALIBRATION_DONE;
+        r.slots[i].decodeState().?.mtp_planner_probes_n = 4;
+        r.slots[i].decodeState().?.mtp_planner_probes_kv = 2;
+    }
+    var geom4_kv3 = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    @memset(geom4_kv3.rows[0..4], group_cost_mod.GroupShape.row(1, 1, 1, 3, 1, 2, 1));
+    var prices4_kv3 = PlannerPrices{ .slots = r.slots[0..4], .geometry = geom4_kv3 };
+    const crossed = planTickDecision(&prices4_kv3, r.slots[0..4], &rows4);
+    try testing.expect(crossed.probe);
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 2, 2 }, crossed.decision.widths[0..4]);
+    for (0..4) |i| {
+        try testing.expectEqual(@as(u8, 0), r.probes(i).*);
+        try testing.expectEqual(@as(u8, 3), r.slots[i].decodeState().?.mtp_planner_probes_kv);
+    }
+}
+
+test "plannerVerifyRows sums 1 + planned width per positive slot" {
+    var r: ProbeRows = .{};
+    r.init();
+    r.slots[0].decodeState().?.mtp_planner_width = 2;
+    r.slots[1].decodeState().?.mtp_planner_width = 4;
+    r.slots[2].decodeState().?.mtp_planner_width = null;
+    try testing.expectEqual(@as(usize, 0), plannerVerifyRows(&.{}));
+    try testing.expectEqual(@as(usize, 3 + 5 + 2), plannerVerifyRows(r.slots[0..3]));
+}
+
+test "8 to 7 to 6 drain uses a compatible sibling without a plain tick or a new probe" {
+    var r: ProbeRows = .{};
+    r.init();
+    const table = &r.xfm.spec.mtp_group_cost;
+    var hist: Planner.History = .{};
+    for (0..16) |i| hist.observe(4, if (i == 0) 0 else 4);
+    const rows: [8]Planner.Row = @splat(.{ .history = &hist, .cap = 4, .latency_ms = 250 });
+    const zeros: [8]u8 = @splat(0);
+    const wide: [8]u8 = @splat(4);
+    const emitted: [8]u32 = @splat(1);
+    for (0..8) |i| r.probes(i).* = Planner.CALIBRATION_DONE;
+    for ([_]usize{ 6, 8 }) |n| {
+        const prices = r.prices(n, 2);
+        const ms: f32 = if (n == 6) 27 else 35;
+        for (0..Planner.MIN_SAMPLES) |_| {
+            _ = r.xfm.spec.group_size_cost.observe(n, ms, table.shape_seq);
+            _ = table.observeShape(prices.keyFor(prices.slots, zeros[0..n]), ms, emitted[0..n], .round);
+            _ = table.observeShape(prices.keyFor(prices.slots, wide[0..n]), ms + 7 * @as(f32, @floatFromInt(n)), emitted[0..n], .round);
+        }
+    }
+    for ([_]usize{ 8, 7, 7, 6 }) |n| {
+        var prices = r.prices(n, 2);
+        if (n == 7) try testing.expect(prices.measuredPlain() == null);
+        const plan = planTickDecision(&prices, r.slots[0..n], rows[0..n]);
+        try testing.expect(!plan.probe);
+        try testing.expect(plan.decision.plain_rate > 0);
+        try testing.expectEqualSlices(u8, wide[0..n], plan.decision.widths[0..n]);
+    }
+    var wrong = r.prices(7, 2);
+    wrong.geometry.kv_format = 4;
+    try testing.expect(wrong.decisionPlain() == null);
+}
+
+test "drain baseline cannot bind a scaled probe refusal and same-size interpolation wins" {
+    var r: ProbeRows = .{};
+    r.init();
+    r.measure(4, 0, 40);
+    r.measure(4, 4, 240);
+    for (0..Planner.MIN_SAMPLES) |_| _ = r.xfm.spec.group_size_cost.observe(4, 40, 0);
+    var prices = r.prices(3, 2);
+    const active = r.slots[0..3];
+    const plain = prices.decisionPlain().?;
+    try testing.expect(prices.measuredPlain() == null);
+    prices.tick_plain = plain;
+    const widths = [_]u8{ 4, 4, 4 };
+    try testing.expect(prices.interpolatedPrice(&widths, plain).?.ms > 180);
+    r.measure(3, 2, 80);
+    try testing.expectApproxEqAbs(@as(f32, 135), prices.interpolatedPrice(&widths, plain).?.ms, 0.001);
+    const history: Planner.History = .{};
+    const rows: [3]Planner.Row = @splat(.{ .history = &history, .latency_ms = 90 });
+    for (0..3) |i| r.probes(i).* = Planner.CALIBRATION_WIDE_START;
+    var decision: Planner.Decision = .{ .n = 3 };
+    try testing.expect(planProbe(&prices, active, &rows, &decision, .calibrate));
+    try testing.expect(decision.upper_ms > 90);
+    try testing.expectEqualSlices(u8, &widths, decision.widths[0..3]);
+}
+
+test "wide calibration at verify cap 64 steps from six through five to four" {
+    const saved = planner_calibration_block_logged;
+    defer planner_calibration_block_logged = saved;
+    var r: ProbeRows = .{};
+    r.init();
+    r.measure(8, 0, 40);
+    var prices = r.prices(8, 2);
+    prices.verify_cap = 64;
+    var history: Planner.History = .{};
+    for (0..Planner.MIN_SAMPLES) |_| history.observe(2, 2);
+    const rows: [8]Planner.Row = @splat(.{ .history = &history, .cap = 6, .latency_ms = 200 });
+    for (0..8) |i| r.probes(i).* = Planner.CALIBRATION_WIDE_START;
+    for ([_]u8{ 6, 5, 4 }) |w| {
+        var decision: Planner.Decision = .{ .n = 8 };
+        try testing.expect(planProbe(&prices, &r.slots, &rows, &decision, .calibrate));
+        try testing.expect(std.mem.allEqual(u8, decision.widths[0..8], w));
+        r.measure(8, w, 250);
+    }
+}
+
+test "wide calibration records a full series after an unpriced transition" {
+    var r: ProbeRows = .{};
+    r.init();
+    r.measure(1, 0, 20);
+    var prices = r.prices(1, 2);
+    prices.verify_cap = 64;
+    var history: Planner.History = .{};
+    for (0..Planner.MIN_SAMPLES) |_| history.observe(4, 4);
+    const rows = [_]Planner.Row{.{ .history = &history, .cap = 6, .latency_ms = 200 }};
+    const active = r.slots[0..1];
+    const slot = active[0];
+    const gen = slot.decodeState().?;
+    gen.max_tokens = 32;
+    gen.mtp_planner_probes = Planner.CALIBRATION_WIDE_START;
+    const dec = slot.ensureDecoding();
+    dec.planner_last_width = 2;
+    slot.state = .decoding;
+    gen.epoch_moved = false;
+    const key = prices.keyFor(active, &.{6});
+    for (0..Planner.MIN_SAMPLES + 1) |i| {
+        const plan = planTickDecision(&prices, active, &rows);
+        try testing.expect(plan.probe);
+        const w = plan.decision.widths[0];
+        try testing.expectEqual(@as(u8, 6), w);
+        const transition = plannerPriceTransition(dec.planner_last_width, w, false);
+        try testing.expectEqual(i == 0, transition);
+        dec.planner_last_width = w;
+        dec.planner_last_group_sig = 0;
+        gen.mtp_planner_probe = true;
+        const emitted: u32 = if (i == 1) 3 else 7;
+        gen.completion_tokens += emitted;
+        history.observe(6, emitted - 1);
+        if (transition) {
+            dec.planner_price_transition = true;
+            var state: mtp_round.MtpRoundState = undefined;
+            state.plain_rider = false;
+            state.retained = emitted;
+            var sw = io_util.Stopwatch.init(testing.io);
+            observeGroupRound(active, &.{state}, 1, &sw, 0);
+            try testing.expect(!dec.planner_price_transition);
+            try testing.expectEqual(Planner.CALIBRATION_WIDE_START, r.probes(0).*);
+        } else {
+            recordRound(&r.xfm.spec.mtp_group_cost, key, 100, &.{emitted}, active);
+        }
+    }
+    try testing.expectEqual(Planner.CALIBRATION_DONE, r.probes(0).*);
+    try testing.expect(hasDirectSpecSample(&prices, active, &.{6}));
+}
+
+test "unprofitable depth five and six stay measured across 8 to 7 to 8" {
+    const saved = planner_depth_two_reject_logged;
+    defer planner_depth_two_reject_logged = saved;
+    var r: ProbeRows = .{};
+    r.init();
+    var history: Planner.History = .{};
+    for (0..20) |_| history.observe(6, 0);
+    const rows: [8]Planner.Row = @splat(.{ .history = &history, .cap = 6, .latency_ms = 250 });
+    for (0..8) |i| r.probes(i).* = Planner.CALIBRATION_DONE;
+    for ([_]usize{ 8, 7 }) |n| {
+        r.measure(n, 0, 30);
+        r.measure(n, 2, 80);
+        r.measure(n, if (n == 8) 6 else 5, 150);
+    }
+    for ([_]usize{ 8, 7, 8 }) |n| {
+        var prices = r.prices(n, 2);
+        prices.verify_cap = 64;
+        const plan = planTickDecision(&prices, r.slots[0..n], rows[0..n]);
+        try testing.expect(!plan.probe);
+        try testing.expect(std.mem.allEqual(u8, plan.decision.widths[0..n], 0));
+        for (0..n) |i| try testing.expectEqual(Planner.CALIBRATION_DONE, r.probes(i).*);
+    }
+}
+
+test "interpolatedPrice anchors same-n interpolation on drainPlain latency_base_ms" {
+    var r: ProbeRows = .{};
+    r.init();
+    // 2 -> 1 drain with stale low SizeTable(2) = 10 ms alongside tagged plain(2) = 100 ms.
+    r.measure(2, 0, 100);
+    r.measure(2, 4, 120);
+    for (0..Planner.MIN_SAMPLES) |i| _ = r.xfm.spec.group_size_cost.observe(2, 10, @intCast(i));
+    // After 3 drained ticks, direct spec(1, w=4) = 120 ms is measured while plain(1) is still unmeasured.
+    r.measure(1, 4, 120);
+    var prices = r.prices(1, 2);
+    const dp = prices.decisionPlain() orelse return error.TestUnexpectedResult;
+    try testing.expect(dp.ms < 10); // stale SizeTable tightened throughput floor
+    try testing.expectApproxEqAbs(@as(f32, 100), dp.latency_base_ms.?, 0.01);
+    // Same-n interpolation to w=1 (d_cand <= d_ref) must anchor on latency_base_ms (100 ms), NOT plain.ms (5 ms).
+    const p1 = prices.interpolatedPrice(&.{1}, dp) orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 105), p1.ms, 0.01);
+    // Invalid latency_base_ms must be rejected cleanly.
+    var bad = dp;
+    bad.latency_base_ms = std.math.nan(f32);
+    try testing.expect(prices.interpolatedPrice(&.{1}, bad) == null);
 }

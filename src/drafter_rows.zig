@@ -726,8 +726,8 @@ test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-con
     try testing.expect(p.calib_tail.probability(0.55) > 0.80);
     try testing.expect(p.rows(&block) > before_rows);
 
-    // Stopping-time isolation: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
-    var iso = Policy{};
+    // Stopping-time isolation on resident priors: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
+    var iso = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
     const c0 = logit(0.95);
     const c1 = logit(0.55);
     const c2 = logit(0.20);
@@ -739,30 +739,37 @@ test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-con
     try testing.expectEqual(tail_bin0_before, iso.calib_tail.seen[0]);
     try testing.expect(iso.calib_tail.seen[1] > tail_seen_before[1]);
 
-    // Unbiased tail prior on a fresh Policy starts at raw confidence and adapts downward when tail drafts miss.
-    var over = Policy{};
+    // Unbiased tail prior on a fresh resident Policy starts at raw confidence and adapts downward when tail drafts miss.
+    var over = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
     try testing.expectApproxEqAbs(@as(f32, 0.55), over.calib_tail.probability(0.55), 1e-4);
     for (0..20) |_| over.observeRound(&.{ c0, c1, c1 }, 4, 1, 3.0, 31.5);
     try testing.expect(over.calib_tail.probability(0.55) < 0.40);
+
+    // Streamed priors (default prior_step = 9 ms) keep unified calibration so low k=0 acceptance cools tail widths.
+    var streamed = Policy{};
+    const s_tail_before = streamed.calib_tail.seen;
+    for (0..20) |_| streamed.observeRound(&.{ c1, c1, c1 }, 4, 0, 3.2, 35.0);
+    try testing.expectEqual(s_tail_before, streamed.calib_tail.seen);
+    try testing.expect(streamed.calib.probability(0.55) < 0.40);
 }
 
-test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and only counts zero-accept rounds" {
+test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and clamps streamed loads" {
     const conf = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5 };
-    // Fast TP4 resident drafter (draft_ms / plain_ms = 1.4 / 11.5 < 0.20): never clamps to short_drafts.
+    // Fast TP4 resident drafter (prior = 0.65, draft_ms / plain_ms < 0.20): only counts accepted == 0 and never clamps.
     var tp4 = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 });
+    for (0..6) |_| tp4.observeRound(&conf, 4, 1, 1.2, 13.5);
+    try testing.expectEqual(@as(u2, 0), tp4.low_stages);
     for (0..5) |_| tp4.observeRound(&conf, 4, 0, 1.2, 13.5);
     try testing.expectEqual(@as(u2, 3), tp4.low_stages);
     try testing.expectEqual(@as(?u32, null), tp4.draftLimit());
 
-    // Slow/streamed drafter (draft_ms / plain_ms = 6 / 28 >= 0.20): accepted == 1 never advances low_stages,
-    // 3 consecutive zero-accept rounds clamp to short_drafts, and a single accepted draft clears the clamp.
+    // Streamed drafter (default prior_step = 9 ms): clamps to short_drafts after 3 consecutive accepted < short_drafts
+    // rounds even when draft_ms is ~3.2 ms (< 0.20 * plain_ms), and clears once accepted >= short_drafts.
     var slow = Policy.init(.{}, 5);
-    for (0..6) |_| slow.observeRound(&conf, 4, 1, 6.0, 55.0);
-    try testing.expectEqual(@as(u2, 0), slow.low_stages);
-    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
-    for (0..3) |_| slow.observeRound(&conf, 4, 0, 6.0, 55.0);
+    for (0..3) |_| slow.observeRound(&conf, 4, 1, 3.2, 35.0);
+    try testing.expectEqual(@as(u2, 3), slow.low_stages);
     try testing.expectEqual(@as(?u32, Policy.short_drafts), slow.draftLimit());
-    slow.observeRound(&conf, 3, 1, 6.0, 46.0);
+    slow.observeRound(&conf, 3, 2, 3.2, 32.0);
     try testing.expectEqual(@as(u2, 0), slow.low_stages);
     try testing.expectEqual(@as(?u32, null), slow.draftLimit());
 }
@@ -793,4 +800,53 @@ test "drafter rows: observeRound tolerates verified == 0 without underflow and n
     p.observeRound(&.{ std.math.nan(f32), 2.0 }, 3, 0, 5.0, 25.0);
     for (p.calib.hit) |h| try testing.expect(std.math.isFinite(h));
     for (p.calib_tail.hit) |h| try testing.expect(std.math.isFinite(h));
+}
+
+test "drafter planner: warm probes preserve streamed fast backoff across plain and dismissed rounds" {
+    inline for (.{ false, true }) |pipeline| {
+        var p = Policy{};
+        var reference = Cost{};
+        p.gate.mode = .probe;
+        for (0..p.gate.cfg.probe_ticks) |_| {
+            if (pipeline) {
+                p.observePipelinedPlain(14);
+                reference.observePipelinedPlain(14);
+            } else {
+                p.observePlain(14);
+                reference.observePlain(14);
+            }
+        }
+        try testing.expectEqual(@as(f32, 14), p.cost.plain_ms);
+        p.gate.edge = 0;
+        p.observeRound(&.{0}, 2, 1, 4, 36);
+        try testing.expectEqual(@as(u32, 0), p.gate.owed);
+        reference.observeRound(1, 36, 4);
+        p.observeRound(&.{0}, 1, 0, 4, 36);
+        try testing.expectEqual(reference.plain_ms, p.cost.streamed_backoff_ms.?);
+    }
+}
+
+test "drafter planner: serial probes correct stale plain and marginal costs in both directions" {
+    inline for (.{ 14.0, 36.0 }) |ms| {
+        var p = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3 });
+        p.cost.step_ms = if (ms < 24) 1.1 else 4;
+        p.gate.mode = .probe;
+        for (0..p.gate.cfg.probe_ticks) |_| p.observePipelinedPlain(ms);
+        try testing.expectEqual(@as(f32, ms), p.cost.plain_ms);
+        try testing.expectEqual(p.cost.prior, p.cost.step_ms);
+    }
+}
+
+test "drafter planner: probe clamp is relative to the smoothed baseline" {
+    inline for (.{ 0.01, 1000.0 }, .{ 0.125, 8.0 }) |ms, factor| {
+        var p = Policy.initWithPriors(.{}, 3, .{ .plain_ms = 14, .step_ms = 2.8, .draft_ms = 4.5 });
+        var baseline = p.cost;
+        p.gate.mode = .probe;
+        for (0..p.gate.cfg.probe_ticks) |_| {
+            baseline.observePlain(ms);
+            p.observePlain(ms);
+        }
+        try testing.expectEqual(baseline.plain_ms * factor, p.cost.plain_ms);
+        try testing.expectEqual(null, p.cost.streamed_backoff_ms);
+    }
 }

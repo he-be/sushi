@@ -92,7 +92,6 @@ function effortPostBody(fam, drafts, defaultWord) {
   return { effort: { [fam.family]: body } };
 }
 
-/* Models and Settings views: model-settings.json and the SSD prefix cache, through /v1/settings and /v1/prefix-cache. */
 function adminBytes(n) {
   n = Number(n) || 0;
   const g = n / 1024 ** 3;
@@ -181,14 +180,18 @@ function adminControlValue(spec, text, badInput) {
     if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
   } else if (!(spec.type === "int" ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)$/).test(text)) return { ok: false };
   const x = Number(text);
-  if (!Number.isFinite(x) || x < spec.min || x > spec.max) return { ok: false };
-  return { ok: true, value: x };
+  const belowMin = spec.min_exclusive
+    ? (x <= spec.min || Math.fround(x) <= Math.fround(spec.min))
+    : x < spec.min;
+  if (!Number.isFinite(x) || belowMin || x > spec.max) return { ok: false };
+  return { ok: true, value: x === 0 ? 0 : x };
 }
 // What is wrong with a typed value, or null.
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
   const ui = adminUiSpec(spec);
   if (ui.max_decimals === 1) return `Enter a number from ${ui.min} to ${ui.max} (at most 1 decimal digit)`;
+  if (ui.min_exclusive) return `Enter a number above ${ui.min} and at most ${ui.max}`;
   const noun = ui.type === "int" ? "a whole number" : "a number";
   return ui.max >= 4294967295 ? `Enter ${noun} of ${ui.min} or more` : `Enter ${noun} from ${ui.min} to ${ui.max}`;
 }
@@ -371,6 +374,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
+    temperature: ["Temperature", "How much randomness sampling has when an app sets no temperature of its own. 0 is greedy (always the most likely next token); higher is more varied. An app's own value wins, then the --temp launch flag.", "--temp",
+      "0 always picks the single most likely token (deterministic). Around 0.6–0.8 is a common creative default; 1.0 leaves the model's own distribution alone. Applies at once.", ""],
+    top_p: ["Top-p (nucleus sampling)", "The smallest set of most-likely tokens whose total probability reaches this share, when an app sets no top_p of its own. Must be above 0 and at most 1. An app's own value wins, then the --top-p launch flag.", "--top-p",
+      "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
+    top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
+      "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
     expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash, Step-5). Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
       "Only useful when generation is slow because routed experts stream from SSD. Higher levels bias harder toward cached experts (faster, less exact), calibrated per model. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
@@ -451,6 +460,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (v == null) return "Default";
     if (spec.type === "bool") return `Default (${v ? "On" : "Off"})`;
     if (spec.type === "choice") return `Default (${choiceLabel(spec.name, String(v)).replace(/ \(.*\)$/, "")})`;
+    // Fractional sampling defaults (0.6, 0.95) read clean as-is; whole counts take grouping.
+    if (spec.type === "number") return `Default (${String(v)})`;
     return `Default (${Number(v).toLocaleString("en-US")})`;
   };
   // The RoPE and window a Context extension choice leaves the model with, from the config.json's own `rope` (native window first).
@@ -479,7 +490,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, listFilter: "all", per: new Map(), props: new Map(), propsSig: new Map(), propsSeq: new Map(), propsApplied: new Map(), previews: new Map(), previewSig: "", previewSeq: 0, previewApplied: 0, rowsRev: 0, savingServer: new Set(), cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, mcpWorkspaceText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "", staleExpanded: false, staleLimit: 20,
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, domainOpen: {}, tuningOpen: {}, domainFilter: "all", saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
@@ -1000,7 +1011,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
-  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1" };
+  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1", temperature: "0.05", top_p: "0.05" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
@@ -2619,7 +2630,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(cacheWarn, want > room ? `More than this disk has free (${adminBytes(room)}, counting this cache's own use).` : "");
     setHidden(cacheWarn, want <= room);
     // The table is rebuilt only when the answer or the loaded set changed.
-    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]);
+    const sig = A.stores.cache.text + rowsOf().filter((m) => m.state === "ready").map((m) => m.id) + [...A.busy] + JSON.stringify([...A.rates]) + A.staleExpanded + A.staleLimit;
     if (A.tbody !== sig) {
       A.tbody = sig;
       const now = Date.now(), td = (text, cls, extra) => h("td", { class: cls, text, ...extra });
@@ -2627,12 +2638,57 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       const act = (n) => n.model ? clear(() => clearModel(n.model), reqModel(n.model)) : n.held_by_other_process ? h("span", { class: "muted", text: "kept: in use" })
         : clear(() => clearNamespace(n), { scope: "namespace", id: n.id });
       const perSec = (n) => { const r = A.rates.get(n.id); return r === undefined ? "-" : r ? `${adminBytes(r)}/s` : "idle"; };
-      q("cacheRows").replaceChildren(...(c.namespaces.length ? c.namespaces.map((n) => h("tr", {},
+      const nsRow = (n) => h("tr", {},
         h("td", { class: "wrap" }, h("span", { class: `dot ${n.model ? "ok" : "off"}`, style: "display:inline-block;margin-right:6px" }), n.model || (n.held_by_other_process ? "Other sushi server" : h("span", { class: "tip-u", tabindex: "0", text: "Unused", "data-tip": "No loaded model uses this cache: an older sushi version, a changed model, or a model that is not loaded.", "data-term": "stale prefix cache namespace" }))),
         td(adminBytes(n.bytes), "n"), td(adminAgo(n.newest_mtime, now)), td(String(n.entries), "n adv"), td(n.id.slice(0, 8), "adv mono", { title: n.id }),
         td(n.tier ? `${adminBytes(n.tier.used_bytes)} / ${adminBytes(n.tier.cap_bytes)}` : "-", "n adv"), td(n.tier ? adminBytes(n.tier.written_bytes) : "-", "n adv"), td(perSec(n), "n adv"),
-        h("td", { class: "n" }, act(n))))
-        : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))]));
+        h("td", { class: "n" }, act(n)));
+      // Many unused namespaces would make the page grow without bound: collapse them behind one summary row.
+      const STALE_INLINE_LIMIT = 5;
+      const STALE_PAGE_SIZE = 20;
+      const active = c.namespaces.filter((n) => n.model || n.held_by_other_process);
+      const stale = c.namespaces.filter((n) => !n.model && !n.held_by_other_process);
+      let rows;
+      if (stale.length <= STALE_INLINE_LIMIT) {
+        A.staleExpanded = false;
+        A.staleLimit = STALE_PAGE_SIZE;
+        rows = c.namespaces.length ? c.namespaces.map(nsRow) : [h("tr", {}, h("td", { colspan: 9, class: "muted", text: "Nothing cached yet. Caches appear after a loaded model answers." }))];
+      } else {
+        const totalStaleBytes = stale.reduce((a, n) => a + (Number(n.bytes) || 0), 0);
+        const totalStaleEntries = stale.reduce((a, n) => a + (Number(n.entries) || 0), 0);
+        const newestStaleMtime = stale.reduce((a, n) => Math.max(a, Number(n.newest_mtime) || 0), 0);
+        const mine = A.busy.has(JSON.stringify({ scope: "stale" }));
+        const toggleStale = () => {
+          if (A.staleExpanded) { A.staleExpanded = false; A.staleLimit = STALE_PAGE_SIZE; } else A.staleExpanded = true;
+          renderSettings();
+        };
+        const summary = h("tr", { class: "cache-stale-summary", "data-role": "stale-summary" },
+          h("td", { class: "wrap" },
+            h("span", { class: "dot off", style: "display:inline-block;margin-right:6px" }),
+            `${stale.length} unused caches`,
+            " ",
+            h("button", { class: "btn sm", type: "button", "data-action": "toggle-stale", text: A.staleExpanded ? "Hide list" : "Show list", onclick: toggleStale })),
+          td(adminBytes(totalStaleBytes), "n"),
+          td(adminAgo(newestStaleMtime, now)),
+          td(String(totalStaleEntries), "n adv"),
+          td("-", "adv"), td("-", "n adv"), td("-", "n adv"), td("-", "n adv"),
+          h("td", { class: "n" }, h("button", { class: "btn sm danger", type: "button", text: mine ? "Clearing…" : "Clear all…", disabled: clearing, "aria-busy": mine ? "true" : null, onclick: () => clearScope("stale") })));
+        rows = [...active.map(nsRow), summary];
+        if (A.staleExpanded) {
+          const shownStale = stale.slice(0, Math.min(stale.length, A.staleLimit));
+          rows.push(...shownStale.map(nsRow));
+          if (stale.length > A.staleLimit) {
+            const remaining = stale.length - A.staleLimit;
+            const show = Math.min(STALE_PAGE_SIZE, remaining);
+            rows.push(h("tr", { class: "cache-stale-more", "data-role": "stale-more" },
+              h("td", { colspan: 9 },
+                h("button", { class: "btn sm", type: "button", text: `Show ${show} more (${remaining} remaining)`, onclick: () => { A.staleLimit += STALE_PAGE_SIZE; renderSettings(); } }),
+                " ",
+                h("button", { class: "btn sm", type: "button", text: "Hide list", onclick: toggleStale }))));
+          }
+        }
+      }
+      q("cacheRows").replaceChildren(...rows);
     }
     setHidden(q("clearBox"), allBytes(c) === 0);
     setHidden(q("clearNote"), staleBytes(c) === 0);

@@ -1734,9 +1734,14 @@ test "encodeByteLevel scratch reuse: bit-exact parity and dramatically lower all
     defer repeated.deinit(a);
     for (0..300) |_| try repeated.appendSlice(a, " hello world");
 
+    var mixed: std.ArrayList(u8) = .empty;
+    defer mixed.deinit(a);
+    for (0..32) |_| try mixed.appendSlice(a, " abc\x00\xff\xc0 hello 世界 🚀 world!");
+
     const cases = [_][]const u8{
         "hello",
         repeated.items,
+        mixed.items,
         multi_kb.items,
     };
 
@@ -2636,4 +2641,79 @@ test "Tokenizer.tokenHasNewline: parity on special, added, <0x0A>, CR, LF, direc
         try testing.expect(!tok.tokenHasNewline(std.math.maxInt(u32)));
         try testing.expect(!tok.tokenHasNewline(std.math.maxInt(u32) - 1));
     }
+}
+
+test "tokenizer BPE preserves missing intermediate symbols, duplicate ranks and long merges" {
+    const a = testing.allocator;
+    const json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "model":{"type":"BPE","vocab":{"abdef":0,"ab":1,"bc":2,"a":3,"c":4,"a\u0000":5,"b":6},
+        \\ "merges":["b c","a b","b c","ab d","abd e","abde f",["a","\u0000"]]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    const ids = try tok.encode(a, "abc");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 1, 4 }, ids);
+    const long = try tok.encode(a, "abdef");
+    defer a.free(long);
+    try testing.expectEqualSlices(u32, &.{0}, long);
+
+    // The existing ("a", "b") rule must not match ("a\\0", "b").
+    const nul = try tok.bpeMerge(a, "a\x00b");
+    defer a.free(nul);
+    try testing.expectEqualSlices(u32, &.{ 5, 6 }, nul);
+}
+
+test "tokenizer short BPE matches greedy rescan across ties and heap boundary" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmpty(a);
+    defer deinitTestTokenizer(&tok);
+    const symbols = [_][]const u8{ "a", "b", "aa", "ab", "ba", "bb", "aba", "bab", "abab", "baba" };
+    for (symbols, 0..) |s, id| try tok.vocab.put(s, @intCast(id));
+    for (symbols[2..], 2..) |s, id| {
+        for (1..s.len) |i| try tok.merge_ranks.put(.{ .left = s[0..i], .right = s[i..] }, if (id == 5) std.math.maxInt(u32) else @intCast(id % 2));
+    }
+    var seed: u32 = 42;
+    for (1..15) |len| {
+        for (0..32) |_| {
+            var word: [14]u8 = undefined;
+            var bounds: [15]usize = undefined;
+            bounds[0] = 0;
+            for (0..len) |i| {
+                seed = seed *% 1664525 +% 1013904223;
+                word[i] = if (seed >> 31 == 0) 'a' else 'b';
+                bounds[i + 1] = i + 1;
+            }
+            var n = len;
+            while (n > 1) {
+                var best: ?u32 = null;
+                var split: usize = 0;
+                for (1..n) |i| {
+                    const rank = tok.merge_ranks.get(.{ .left = word[bounds[i - 1]..bounds[i]], .right = word[bounds[i]..bounds[i + 1]] }) orelse continue;
+                    if (best == null or rank < best.?) {
+                        best = rank;
+                        split = i;
+                    }
+                }
+                if (best == null) break;
+                for (split..n) |i| bounds[i] = bounds[i + 1];
+                n -= 1;
+            }
+            const got = try tok.bpeMerge(a, word[0..len]);
+            defer a.free(got);
+            try testing.expectEqual(n, got.len);
+            for (got, 0..) |id, i| try testing.expectEqual(tok.vocab.get(word[bounds[i]..bounds[i + 1]]).?, id);
+        }
+    }
+
+    // An odd-length run must pair from the left, even beyond 16-bit offsets.
+    const run = try a.alloc(u8, 65537);
+    defer a.free(run);
+    @memset(run, 'a');
+    const ids = try tok.encodeByteLevel(a, run);
+    defer a.free(ids);
+    try testing.expectEqual(@as(usize, 32769), ids.len);
+    for (ids[0..32768]) |id| try testing.expectEqual(@as(u32, 2), id);
+    try testing.expectEqual(@as(u32, 0), ids[32768]);
 }

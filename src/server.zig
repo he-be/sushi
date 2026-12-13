@@ -1942,11 +1942,14 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
     var vbuf: [64]u8 = undefined;
     const latest = update_mod.availableVersion(&vbuf);
     const update_key = server_state.g_admin_key orelse server_state.g_api_key;
+    var origin_it = http_head.fields(headers, "origin");
+    const first_origin = origin_it.next();
+    const single_origin: ?[]const u8 = if (origin_it.next() != null) "" else first_origin;
     const ask: update_mod.Ask = .{
         .bind_host = server_state.listen_host,
         .port = server_state.listen_port,
         .peer_loopback = http_conn.peerIsLoopback(stream),
-        .origin = http_head.value(headers, "origin"),
+        .origin = single_origin,
         .key_set = update_key != null,
         .key_ok = if (update_key) |k| http_conn.keyMatches(k, headers, raw_path) else true,
         .host_managed = server_state.host_managed,
@@ -2127,6 +2130,9 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     // return to 0 the moment the prefill ends.
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic));
+    // The admission cap never changes after init; publishing it here (with the other gauges) keeps
+    // /metrics.json's `max_concurrent` in step with the queue counts beside it.
+    ctx.metrics.max_concurrent.set(ctx.scheduler.max_concurrent);
 
     metrics_history.process.push(ctx.scheduler.io, .{
         .t_ms = io_util.nowMs(ctx.scheduler.io),

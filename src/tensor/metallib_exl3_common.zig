@@ -64,6 +64,11 @@ pub fn capDownPrepared(targs: []const RuntimeTarg) bool {
     return idim > 0 and idim <= tg_caps.down_prepared;
 }
 
+pub fn capDownDevicePrepared(targs: []const RuntimeTarg) bool {
+    const idim = findIntTarg(targs, "IDIM") orelse return false;
+    return idim > 0 and @rem(idim, 128) == 0;
+}
+
 pub fn capClampedMidDown(targs: []const RuntimeTarg) bool {
     const idim = findIntTarg(targs, "IDIM") orelse return false;
     return idim > 0 and idim <= tg_caps.clamped_mid_prepared;
@@ -204,6 +209,7 @@ pub const bf_f32 = [_]Dtype{ .bfloat16, .float32 };
 
 pub fn replaceOnceAlloc(a: std.mem.Allocator, src: []const u8, old: []const u8, new: []const u8) ![]u8 {
     const at = std.mem.indexOf(u8, src, old) orelse std.debug.panic("metallib_exl3: missing anchor '{s}'", .{old});
+    if (std.mem.indexOf(u8, src[at + old.len ..], old) != null) std.debug.panic("metallib_exl3: duplicate anchor '{s}'", .{old});
     return std.mem.concat(a, u8, &.{ src[0..at], new, src[at + old.len ..] });
 }
 
@@ -1208,7 +1214,7 @@ pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefil
                         .down = !is_pair,
                         .pack_pair = is_pair,
                         .shared_nax_pair = is_pair and std.mem.indexOf(u8, base.name, "_snax") != null,
-                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g2") != null) .grouped else .ungrouped,
+                        .pm_down = if (!is_down) .none else if (std.mem.indexOf(u8, base.name, "_g") != null) .grouped else .ungrouped,
                         .mid = is_mid,
                     });
                 }
@@ -1315,10 +1321,10 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
 
     switch (kind) {
         .nax => {
-            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = uint(ROW_CAP) * KPARTS * 128u;");
+            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;", "constexpr uint RC_ = uint(ROW_CAP); constexpr uint PART_F = ((RC_ <= 8u ? RC_ : 8u) * KPARTS > RC_ ? (RC_ <= 8u ? RC_ : 8u) * KPARTS : RC_) * 128u;");
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
-            s = try replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if (FOLD != 0 || KPARTS > 1u) tgm[");
+            s = try replaceAllAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u)", "if (FOLD != 0 || KPARTS > 1u)");
             s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if (FOLD != 0) {");
             s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if (KPARTS > 1u) {");
         },

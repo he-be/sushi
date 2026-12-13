@@ -539,9 +539,18 @@ fn geluErf(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     const kept: ?*trunk.TrunkConsts = if (slot != null) self.cells.consts else null;
     const inv_sqrt2 = if (kept) |c| blk: {
         const i = slot.?;
-        if (c.inv_sqrt2[i] == null) c.inv_sqrt2[i] = try scalarOf(0.70710678118654752, dt, self.s);
+        if (c.inv_sqrt2[i]) |a| break :blk a;
+        const scope = mlx.engine.enter(self.s);
+        defer scope.end();
+        if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) {
+            scratch = try scalarOf(0.70710678118654752, dt, self.s);
+            break :blk scratch;
+        }
+        c.inv_sqrt2[i] = try scalarOf(0.70710678118654752, dt, self.s);
         break :blk c.inv_sqrt2[i].?;
     } else blk: {
+        const scope = mlx.engine.enter(self.s);
+        defer scope.end();
         scratch = try scalarOf(0.70710678118654752, dt, self.s);
         break :blk scratch;
     };
@@ -1612,8 +1621,8 @@ pub fn mropeCosSinAt(self: *Trunk, positions: mrope.PositionContext, start: usiz
     const sf = try mlx.newData(sin_buf.ptr, &shape, .float32);
     defer _ = mlx.mlx_array_free(sf);
     var cos = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_astype(&cos, cf, dtype, self.s));
     errdefer _ = mlx.mlx_array_free(cos);
+    try mlx.check(mlx.mlx_astype(&cos, cf, dtype, self.s));
     var sin = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sin);
     try mlx.check(mlx.mlx_astype(&sin, sf, dtype, self.s));
@@ -1850,10 +1859,22 @@ pub const GdnProj = struct { qkv: mlx.mlx_array, z: mlx.mlx_array };
 /// The bf16 zero and -inf every mask is built from.
 fn maskScalars(self: *const Trunk) !MaskScalars {
     const c = self.cells.consts orelse {
+        const scope = mlx.engine.enter(self.s);
+        defer scope.end();
         const zero = try bf16Scalar(0.0, self.s);
         errdefer _ = mlx.mlx_array_free(zero);
         return .{ .zero = zero, .neg_inf = try bf16Scalar(-std.math.inf(f32), self.s), .owned = true };
     };
+    if (c.mask_zero != null and c.mask_neg_inf != null) {
+        return .{ .zero = c.mask_zero.?, .neg_inf = c.mask_neg_inf.?, .owned = false };
+    }
+    const scope = mlx.engine.enter(self.s);
+    defer scope.end();
+    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) {
+        const zero = try bf16Scalar(0.0, self.s);
+        errdefer _ = mlx.mlx_array_free(zero);
+        return .{ .zero = zero, .neg_inf = try bf16Scalar(-std.math.inf(f32), self.s), .owned = true };
+    }
     if (c.mask_zero == null) c.mask_zero = try bf16Scalar(0.0, self.s);
     if (c.mask_neg_inf == null) c.mask_neg_inf = try bf16Scalar(-std.math.inf(f32), self.s);
     return .{ .zero = c.mask_zero.?, .neg_inf = c.mask_neg_inf.?, .owned = false };

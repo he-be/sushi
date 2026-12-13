@@ -663,11 +663,12 @@ pub fn rerankSelect(
 
 fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse) !mlx.mlx_array {
     const shape = mlx.getShape(x);
-    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > 32) return error.MtpRerankBatchTooWide;
+    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > transformer_mod.MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
     if (shape.len == 3 and shape[1] != 1) return error.MtpRerankInputShape;
+    if (try @import("verify_qmm.zig").mtpCoarseNax(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try transformer_mod.mtpCoarsePairs(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try @import("trunk.zig").msvQmvRows(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
-    // Neither kernel above covers 2-bit (`mtpCoarsePairs` is 3-bit only,
+    // None of the kernels above cover 2-bit (`mtpCoarseNax` / `mtpCoarsePairs` are 3-bit only,
     // `msvQmvRows` takes 3/4/8), so without this a 2-bit head falls to the
     // per-row loop below and reads the ~159 MB coarse weight N times. One
     // batched qmm reads it once for the whole [N, 1, K] block.
@@ -678,7 +679,7 @@ fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse
         return out;
     }
     const n: usize = @intCast(shape[0]);
-    var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var parts: [transformer_mod.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts[0..n]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     };
@@ -716,9 +717,10 @@ pub fn rerankShortlistsBatched(
 ) !bool {
     const rc = if (coarse.*) |*p| p else return false;
     const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 3 or xsh[0] < 1) return error.MtpRerankInputShape;
     const N: usize = @intCast(xsh[0]);
     if (N != out.len) return error.MtpRerankBatchLengthMismatch;
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > transformer_mod.MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
 
     var coarse_logits = try rerankCoarseRows(s, x, rc);
     defer _ = mlx.mlx_array_free(coarse_logits);
@@ -770,15 +772,16 @@ pub fn rerankSelectBatched(
     suppress_mask: ?mlx.mlx_array,
 ) !?mlx.mlx_array {
     const xsh = mlx.getShape(x);
+    if (xsh.len < 2 or xsh.len > 3 or xsh[0] < 1) return error.MtpRerankInputShape;
     const N: usize = @intCast(xsh[0]);
     if (N <= 1) return rerankSelect(s, target, coarse, logged, x, suppress_mask);
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > transformer_mod.MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
 
-    var shortlists: [32]Shortlist = undefined;
+    var shortlists: [transformer_mod.MAX_BATCH_ROWS]Shortlist = undefined;
     if (!try rerankShortlistsBatched(s, target, coarse, logged, x, suppress_mask, shortlists[0..N])) return null;
     defer for (shortlists[0..N]) |*sl| sl.deinit();
 
-    var id_parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var id_parts: [transformer_mod.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (id_parts[0..N]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     };
@@ -2268,8 +2271,20 @@ test "mtp: row-axis coarse logits equal each solo readout" {
     defer fx.deinit();
     var rc = (try buildRerankCoarse(s, &fx.xfm, 3)) orelse return error.CoarseBuildDeclined;
     defer rc.deinit();
-    {
-        for ([_]usize{ 2, 4, 8, 17 }) |n| {
+    const verify_qmm = @import("verify_qmm.zig");
+    const nax_gate = @import("nax_gate.zig");
+    const nax_hw = nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
+
+    // Pass 1: active hardware path (NAX `mtpCoarseNax` for n in 3..64 on M5+).
+    // Pass 2 (on NAX hardware): pin bit-for-bit parity for both SIMD and the per-row fallback.
+    for ([_]bool{ false, true }) |force_off_nax| {
+        if (force_off_nax and !nax_hw) continue;
+        const off = if (force_off_nax) sushi_exl3.device.forceMatrix(false) else null;
+        defer if (off) |guard| guard.end();
+        const use_nax = nax_hw and !force_off_nax;
+
+        for ([_]usize{ 2, 4, 8, 17, 32 }) |n| {
+            if (n == 32 and !use_nax) continue;
             var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
             defer for (parts[0..n]) |x| {
                 if (x.ctx != null) _ = mlx.mlx_array_free(x);
@@ -2281,9 +2296,12 @@ test "mtp: row-axis coarse logits equal each solo readout" {
             defer _ = mlx.mlx_array_free(x);
             try mlx.check(mlx.mlx_concatenate_axis(&x, vec, 0, s));
             const before = moe_gqmv.mtp_head_row_dispatches;
+            const nax_before = verify_qmm.mtp_coarse_nax_dispatches;
             const got = try rerankCoarseRows(s, x, &rc);
             defer _ = mlx.mlx_array_free(got);
-            try testing.expectEqual(@as(usize, if (n <= 16) 1 else 0), moe_gqmv.mtp_head_row_dispatches - before);
+            const expect_nax = use_nax and n >= 3 and n <= 64;
+            try testing.expectEqual(@as(usize, if (expect_nax) 1 else 0), verify_qmm.mtp_coarse_nax_dispatches - nax_before);
+            try testing.expectEqual(@as(usize, if (!expect_nax and n <= 16) 1 else 0), moe_gqmv.mtp_head_row_dispatches - before);
             for (parts[0..n], 0..) |input, i| {
                 var want = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(want);
@@ -2291,14 +2309,52 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, got, &[_]c_int{ @intCast(i), 0, 0 }, 3, &[_]c_int{ @intCast(i + 1), 1, rc.rows }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-                var same = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(same);
-                try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
-                try mlx.check(mlx.mlx_array_eval(same));
-                var equal: bool = false;
-                try mlx.check(mlx.mlx_array_item_bool(&equal, same));
-                if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
-                try testing.expect(equal);
+                if (expect_nax) {
+                    var rf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(rf);
+                    var wf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wf);
+                    try mlx.check(mlx.mlx_astype(&rf, row, .float32, s));
+                    try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
+                    try mlx.check(mlx.mlx_array_eval(rf));
+                    try mlx.check(mlx.mlx_array_eval(wf));
+                    const rd = mlx.mlx_array_data_float32(rf).?;
+                    const wd = mlx.mlx_array_data_float32(wf).?;
+                    var dot_rw: f64 = 0.0;
+                    var norm_r: f64 = 0.0;
+                    var norm_w: f64 = 0.0;
+                    var sq_err: f64 = 0.0;
+                    var max_rel: f64 = 0.0;
+                    for (0..@intCast(rc.rows)) |j| {
+                        const rj: f64 = rd[j];
+                        const wj: f64 = wd[j];
+                        try testing.expect(std.math.isFinite(rj));
+                        const diff = rj - wj;
+                        dot_rw += rj * wj;
+                        norm_r += rj * rj;
+                        norm_w += wj * wj;
+                        sq_err += diff * diff;
+                        const rel = @abs(diff) / @max(@as(f64, 1.0), @abs(wj));
+                        if (rel > max_rel) max_rel = rel;
+                    }
+                    const cos = dot_rw / (@sqrt(norm_r) * @sqrt(norm_w));
+                    const rms_rel = @sqrt(sq_err / norm_w);
+                    if (cos < 0.9999 or rms_rel > 0.01 or max_rel > 0.25) {
+                        std.debug.print("coarse NAX logits differ: N={d} row={d} cos={d:.6} rms_rel={d:.6} max_rel={d:.6}\n", .{ n, i, cos, rms_rel, max_rel });
+                    }
+                    try testing.expect(cos >= 0.9999);
+                    try testing.expect(rms_rel <= 0.01);
+                    try testing.expect(max_rel <= 0.25);
+                } else {
+                    var same = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(same);
+                    try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
+                    try mlx.check(mlx.mlx_array_eval(same));
+                    var equal: bool = false;
+                    try mlx.check(mlx.mlx_array_item_bool(&equal, same));
+                    if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
+                    try testing.expect(equal);
+                }
             }
         }
     }
@@ -2853,4 +2909,41 @@ test "mtp: MLX coarse build frees arrays cleanly on every fault including final 
     try testing.expectEqual(@as(c_int, 0), mlx.mlx_get_active_memory(&after_active));
     // Every failed MLX build (including the final mlx_eval fault on k == faults_seen) must free rc.w/s/b.
     try testing.expect(after_active <= base_active);
+}
+
+test "rerankCoarseRows accepts MAX_BATCH_ROWS input rows" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const K: c_int = 256;
+    const V: c_int = 64;
+    const N: c_int = @intCast(@import("trunk.zig").MAX_BATCH_ROWS);
+    var w_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_zeros(&w_bf, &.{ V, K }, 2, .bfloat16, s));
+    var triple = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(triple);
+    try mlx.check(mlx.mlx_quantize(&triple, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(2), "affine", .{}, s));
+    var rc = RerankCoarse{
+        .q = .{ .w = mlx.mlx_array_new(), .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() },
+        .bits = 2,
+        .group_size = 64,
+        .rows = @intCast(V),
+    };
+    defer rc.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.w, triple, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.s, triple, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&rc.q.b, triple, 2));
+
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_zeros(&x, &.{ N, 1, K }, 3, .bfloat16, s));
+
+    const out = try rerankCoarseRows(s, x, &rc);
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectEqual(N, mlx.getShape(out)[0]);
+
+    var x_wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_wide);
+    try mlx.check(mlx.mlx_zeros(&x_wide, &.{ N + 1, 1, K }, 3, .bfloat16, s));
+    try testing.expectError(error.MtpRerankBatchTooWide, rerankCoarseRows(s, x_wide, &rc));
 }

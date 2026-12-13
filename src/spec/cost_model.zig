@@ -60,7 +60,7 @@ pub const CostPriors = struct {
     cliff_rows: usize = 0,
     /// Optional load-class override for `CostPolicy.plain_row_drift` (`null` inherits `CostPolicy.plain_row_drift`).
     plain_row_drift: ?f64 = null,
-    /// Optional upward outlier winsorization multiplier for streamed loads (`0` disables rolling median,
+    /// Optional upward outlier winsorization multiplier for grouped loads (`0` disables rolling median,
     /// winsorization, and excess SSD fill stripping). When `> 0`, `GroupCost.observeVerifyWithFill` rejects
     /// transient 1-2 round SSD cold-miss spikes via a 5-sample rolling median and caps single-round upward
     /// slope updates at `max(current_slope, prior_row_ms) * outlier_cap_mult`.
@@ -154,6 +154,9 @@ pub const SoloCost = struct {
     plain_ms: f32 = default_plain_ms,
     verify_overhead_ms: ?f32 = null,
     pipelined_plain: bool = false,
+    // A warm serial probe can underprice cold SSD rounds. Keep fast backoff
+    // on the smoothed plain samples while verify pricing tracks the probe.
+    streamed_backoff_ms: ?f32 = null,
     step_ms: f32 = prior_step,
     draft_ms: f32 = default_draft_ms,
     /// The step `tick` drifts back to.
@@ -175,6 +178,11 @@ pub const SoloCost = struct {
         return ema * old + (1 - ema) * std.math.clamp(sample, old * 0.7, old * 1.5);
     }
 
+    fn updatePlain(self: *SoloCost, ms: f32) void {
+        self.plain_ms = bounded(self.plain_ms, ms);
+        if (self.streamed_backoff_ms) |ref| self.streamed_backoff_ms = bounded(ref, ms);
+    }
+
     pub fn verifyBase(self: *const SoloCost) f32 {
         return self.plain_ms + (self.verify_overhead_ms orelse 0);
     }
@@ -186,19 +194,19 @@ pub const SoloCost = struct {
             self.observeVerifyBase(ms);
             return;
         }
-        self.plain_ms = bounded(self.plain_ms, ms);
+        self.updatePlain(ms);
     }
 
     pub fn observePipelinedPlain(self: *SoloCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
-        self.plain_ms = bounded(self.plain_ms, ms);
+        self.updatePlain(ms);
         self.pipelined_plain = true;
     }
 
     pub fn observeVerifyBase(self: *SoloCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
         if (!self.pipelined_plain) {
-            self.plain_ms = bounded(self.plain_ms, ms);
+            self.updatePlain(ms);
             return;
         }
         const overhead = @min(@max(ms - self.plain_ms, 0), self.plain_ms * 0.5);
@@ -217,7 +225,8 @@ pub const SoloCost = struct {
             return;
         }
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
-        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, 0.3)), 0.3, 40);
+        const min_step: f32 = if (self.prior >= 5.0) 1.0 else 0.3;
+        self.step_ms = std.math.clamp(bounded(self.step_ms, @max(step, min_step)), min_step, 40);
     }
 
     /// Any tick: the step moves back toward its prior.
@@ -268,6 +277,8 @@ pub const CostPolicy = struct {
     require_measured_plain: bool = false,
     /// Skip sparse verify rounds (`extra_rows < max(2, (n * 3) / 4)`) when fitting `row_ms`.
     guard_sparse_verify: bool = false,
+    /// Resume faster downward drift after this many plain observations without a dense fit (0 disables).
+    stale_plain_rounds: u8 = 0,
     /// Adaptation step-size schedule for `row_ms`.
     row_alpha: RowAlpha = .{ .fast = .{} },
 
@@ -283,6 +294,9 @@ pub const GroupCost = struct {
     pub const outlier_window: usize = 5;
 
     policy: CostPolicy = CostPolicy.default,
+    plain_streak: u8 = 0,
+    /// Current group only. Excluded from timing observations and pre-draft estimates.
+    sunk_draft_ms: f64 = 0,
     /// True when initialized for a streamed (non-fully-resident) load via `forLoad(policy, false)`.
     stream_mode: bool = false,
     base_ms: f64 = CostPolicy.default.resident.base_ms,
@@ -301,7 +315,7 @@ pub const GroupCost = struct {
     /// Learned steady plain-tick SSD fill latency per concurrency `n` (streamed loads only).
     plain_fill_ms: [max_rows + 1]f64 = @splat(0),
     /// Bit `n` is set once `plain_fill_ms[n]` has observed a finite fill measurement (including `0.0` on warm cache hits).
-    plain_fill_seen: u64 = 0,
+    plain_fill_seen: u128 = 0,
     /// Learned fixed latency step when `n <= cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
     cliff_ms: f64 = 0,
     /// Learned marginal slope in the wide regime `total_rows > cliff_rows`.
@@ -393,13 +407,13 @@ pub const GroupCost = struct {
     }
 
     pub fn plainFillSeen(self: *const GroupCost, n: usize) bool {
-        comptime std.debug.assert(max_rows < 64);
-        return n > 0 and n <= max_rows and (self.plain_fill_seen & (@as(u64, 1) << @intCast(n))) != 0;
+        comptime std.debug.assert(max_rows < 128);
+        return n > 0 and n <= max_rows and (self.plain_fill_seen & (@as(u128, 1) << @intCast(n))) != 0;
     }
 
     fn markPlainFillSeen(self: *GroupCost, n: usize) void {
-        comptime std.debug.assert(max_rows < 64);
-        if (n > 0 and n <= max_rows) self.plain_fill_seen |= @as(u64, 1) << @intCast(n);
+        comptime std.debug.assert(max_rows < 128);
+        if (n > 0 and n <= max_rows) self.plain_fill_seen |= @as(u128, 1) << @intCast(n);
     }
 
     fn stripExcessFill(self: *GroupCost, n: usize, verify_only_ms: f64, total_rows: usize, fill_ms: ?f64) f64 {
@@ -470,8 +484,10 @@ pub const GroupCost = struct {
             self.wide_recent_len = 0;
             self.wide_recent_idx = 0;
         }
-        if (apply_drift and self.plain_row_drift > 0) {
-            const drift = @min(self.plain_row_drift, 1.0);
+        self.plain_streak +|= 1;
+        const stale = self.policy.stale_plain_rounds > 0 and self.plain_streak >= self.policy.stale_plain_rounds;
+        if ((apply_drift or stale) and self.plain_row_drift > 0) {
+            const drift = if (stale) @max(0.08, @min(self.plain_row_drift, 1.0)) else @min(self.plain_row_drift, 1.0);
             if (self.row_ms > self.prior_row_ms) {
                 self.row_ms += drift * (self.prior_row_ms - self.row_ms);
             }
@@ -530,6 +546,7 @@ pub const GroupCost = struct {
         }
         self.sparse_recent_len = 0;
         self.sparse_recent_idx = 0;
+        self.plain_streak = 0;
         const adj_verify_ms = self.stripExcessFill(n, verify_only_ms, total_rows, fill_ms);
 
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {

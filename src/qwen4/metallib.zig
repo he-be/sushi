@@ -73,7 +73,6 @@ fn gdnStepSeqFcFilter(targs: []const custom.RuntimeTarg) bool {
     return gdnStepFcFilter(targs);
 }
 
-
 fn gdnDecodeRecurFilter(targs: []const custom.RuntimeTarg) bool {
     const hk = findIntTarg(targs, "HK") orelse return false;
     const hv = findIntTarg(targs, "HV") orelse return false;
@@ -192,6 +191,13 @@ fn hcReadU8Filter(targs: []const custom.RuntimeTarg) bool {
         h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
         r >= 64 and @rem(r, 64) == 0 and @rem(r, gs) == 0 and
         nrows >= 1;
+}
+
+fn hcReadU8NaxFilter(targs: []const custom.RuntimeTarg) bool {
+    const h = findIntTarg(targs, "H") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    return h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
+        r >= 64 and @rem(r, 64) == 0;
 }
 
 fn int8QuantGsOk(targs: []const custom.RuntimeTarg) bool {
@@ -530,6 +536,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "conv_out", .ty = par("T") },
             .{ .name = "state_out", .ty = par("StT") },
             .{ .name = "conv_in", .ty = par("T") },
+            .{ .name = "ab_out", .ty = par("T") },
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
@@ -952,7 +959,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = idxQNormRopeFcFilter,
     },
 
-    // ── qwen4_hc.zig (7 SIMD kernels) ──
+    // ── qwen4_hc.zig (SIMD + NAX kernels) ──
     .{
         .name = "sushi_hc_read_n",
         .source = qhc.HC_FUSED_N_SOURCE,
@@ -1058,6 +1065,32 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = hcReadD8Filter,
     },
     .{
+        .name = "sushi_hc_read_d8_nu",
+        .header = qhc.HC_FUSED8_HEADER,
+        .source = qhc.HC_FUSED8_D_NOUNROLL_SOURCE,
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "ROWS", .kind = .fc_int },
+            .{ .name = "NROWS", .kind = .fc_int },
+        },
+        .fc_filter = hcReadD8Filter,
+    },
+    .{
         .name = "sushi_hc_read_u8",
         .header = qhc.HC_FUSED8_HEADER,
         .source = qhc.HC_FUSED8_U_SOURCE,
@@ -1083,6 +1116,57 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NROWS", .kind = .fc_int },
         },
         .fc_filter = hcReadU8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_u8_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_read_u8_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "act_in", .ty = par("T") },
+            .{ .name = "uw_q", .ty = fix(.uint32) },
+            .{ .name = "uw_s", .ty = par("T") },
+            .{ .name = "uw_b", .ty = par("T") },
+            .{ .name = "ipart_in", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "mixed_out", .ty = par("T") },
+            .{ .name = "inj_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadU8NaxFilter,
+    },
+    .{
+        .name = "sushi_hc_read_d8_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) @embedFile("../kernels/hc_prefill_nax_header.metal") else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/hc_read_d8_nax.metal") else "",
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+            .{ .name = "dpart_out", .ty = fix(.float32) },
+            .{ .name = "cnt", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadU8NaxFilter,
     },
     .{
         .name = "sushi_qwen4_hc_mix_int8",

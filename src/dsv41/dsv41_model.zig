@@ -11,6 +11,7 @@ const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
 const arch_seats = @import("../arch/prefix_controller.zig");
 const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
 const mlx_pages = @import("../mlx_pages.zig");
@@ -354,6 +355,7 @@ pub const Model = struct {
     index_stream_tile: usize = mla.INDEX_STREAM_TILE,
     /// Tests: false keeps the compressed and index rows in the activation dtype, the packed form's reference.
     pack_kv: bool = true,
+    route_stats: ?*RouteStats = null,
     /// Tests: each layer completes on the GPU before the next is built, the decode schedule's reference.
     sync_layers: bool = false,
     /// Prefill layers allowed in flight: a layer is submitted, not waited on, and the host waits only for the oldest of
@@ -427,7 +429,7 @@ pub const Model = struct {
         prefill,
         /// One row of decode.
         step,
-        /// A round's verify chunk.
+        /// A single request's verify chunk. Joined verification uses `.rows`.
         verify,
         /// Requests joined as rows of one decode forward (`extendRows`).
         rows,
@@ -452,9 +454,9 @@ pub const Model = struct {
         };
     }
 
-    /// The most requests one joined forward takes on this GPU: `32` on NAX (`1..16` bit-exact BF16 NAX, `17..32`
-    /// `projectRowsI8`) and `16` on SIMD (`1..8` bit-exact scalar `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime
-    /// cap field so uninitialized-model unit tests remain valid.
+    /// The most requests one joined forward takes on this GPU: `64` on NAX (`1..16` bit-exact BF16 NAX, `17..64`
+    /// `projectRowsI8` in one or two tiles) and `16` on SIMD (`1..8` bit-exact scalar
+    /// `ROWS_SOURCE`, `9..16` `ROWS_SMAT`). Reads no runtime cap field so uninitialized-model unit tests remain valid.
     pub fn maxJoinedRows(self: *const Model) usize {
         return @intCast(exl3.project_rows.rowsMax(self.rowsOf(.rows)));
     }
@@ -714,6 +716,11 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
         if (self.adaptive_modes) |modes| modes.release(self);
+        if (self.route_stats) |stats| {
+            if (stats.visits != 0) stats.report();
+            self.gpa.free(stats.counts);
+            self.gpa.destroy(stats);
+        }
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -838,6 +845,16 @@ pub const Model = struct {
         }
     }
 
+    /// Active joined-slot count for `PassFixed` / loop coda-selection owners: bounded by live seats
+    /// (`config.max_concurrent` when installed) and the served/hardware joined ceiling so lower-concurrency
+    /// loads do not allocate 64 full `urows` slots (~576 MiB) needlessly.
+    pub fn passFixedSlots(self: *const Model) usize {
+        if (!self.serves_rows) return 1;
+        const cap = @max(@as(usize, 1), @min(self.servedJoinedRows(), store_mod.joinedSlotsCap()));
+        if (self.seats.len > 0) return @max(@as(usize, 1), @min(self.seats.len, cap));
+        return cap;
+    }
+
     pub fn makePassFixed(self: *Model, reach: usize) !void {
         self.freePassFixed();
         const has_spec = self.cfg.expert_dec != null and switch (self.experts) {
@@ -845,27 +862,40 @@ pub const Model = struct {
             .resident => false,
         };
         const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
+        const n_slots = self.passFixedSlots();
         const pf = try self.gpa.create(store_mod.PassFixed);
         errdefer self.gpa.destroy(pf);
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
-        self.pass_fixed = pf;
+        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
+        errdefer pf.deinit();
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
+            const active_slots = pf.slot_cap;
             if (lp.earlyExitActive() or need_coda) {
                 const wide = mlx.engine.widePhase();
                 defer wide.end();
                 const s = stateStream(self);
+                errdefer {
+                    fixed_ring.freeOne(&lp.early_exit_prev_x);
+                    fixed_ring.freeSlice(&lp.coda_sel_topk);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
+                    fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
+                }
                 if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
                 if (need_coda) {
-                    const n_slots: usize = if (self.serves_rows) store_mod.max_joined_slots else 1;
-                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..n_slots], pf.topk_cap, .int32, s);
-                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..n_slots], pf.cand_i32_cap, .int32, s);
-                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..n_slots], pf.cand_bool_cap, .bool_, s);
+                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..active_slots], pf.topk_cap, .int32, s);
+                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..active_slots], pf.cand_i32_cap, .int32, s);
+                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..active_slots], pf.cand_bool_cap, .bool_, s);
+                    if (active_slots < store_mod.max_joined_slots) {
+                        fixed_ring.freeSlice(lp.coda_sel_topk[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_i32[active_slots..]);
+                        fixed_ring.freeSlice(lp.coda_sel_cand_bool[active_slots..]);
+                    }
                 }
             }
         }
+        self.pass_fixed = pf;
     }
 
     pub fn freePassFixed(self: *Model) void {
@@ -1012,6 +1042,12 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         .drop = opts.drop,
     };
     errdefer m.deinit();
+    if (optInSwitchOn("SUSHI_DSV41_ROUTE_STATS")) {
+        const counts = try gpa.alloc(u32, cfg.experts);
+        errdefer gpa.free(counts);
+        m.route_stats = try gpa.create(RouteStats);
+        m.route_stats.?.* = .{ .counts = counts };
+    }
     var batch: InitBatch = .{};
     m.init_batch = &batch;
     defer {
@@ -1260,6 +1296,10 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
+    if (m.route_stats) |stats| {
+        if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.session.mode != .dry)
+            try stats.record(rows, r.idx);
+    }
     const sf = ffn_in.sf;
     const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
     moe_mod.expands_folded += @intFromBool(folded);
@@ -3462,7 +3502,11 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
     const e = &m.engrams[ei];
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .boot);
-    defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+    defer {
+        const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+        m.engram_wait_ns += dt;
+        timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(m.cfg.engram.layers[ei]));
+    }
     if (p.engram_rows[ei].ctx == null) {
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
@@ -4236,7 +4280,11 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         const e = &m.engrams[ei];
         const io = std.Io.Threaded.global_single_threaded.io();
         const t0 = std.Io.Timestamp.now(io, .boot);
-        defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+        defer {
+            const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+            m.engram_wait_ns += dt;
+            timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(li));
+        }
         if (p.engram_rows[ei].ctx == null) {
             const rt = w_mod.readStart();
             defer w_mod.readDone(.engram, rt);
@@ -4316,6 +4364,59 @@ const BuildOut = struct {
     committed: bool = true,
 };
 
+/// Physical indices repeat in the loop. Keep the Engram kickoff and first short burst,
+/// then let Cooler split longer runs at its own dispatch and freed-byte limits.
+pub fn residentRidesCB(layers: usize, li: usize, rows: usize) bool {
+    if (li == 0 or li == 3 or li + 1 >= layers) return false;
+    return if (rows <= NARROW_ROWS) (li & 15) != 15 else (li & 3) != 3;
+}
+
+const RouteStats = struct {
+    counts: []u32,
+    visits: u64 = 0,
+    total_rows: u64 = 0,
+    total_slots: u64 = 0,
+    unique_experts: u64 = 0,
+    hits: [4]u64 = @splat(0),
+
+    fn add(self: *RouteStats, rows: usize, ids: []const u32) void {
+        const counts = self.counts;
+        @memset(counts, 0);
+        for (ids) |id| {
+            if (id >= counts.len) return;
+            counts[id] += 1;
+        }
+        self.visits += 1;
+        self.total_rows += rows;
+        self.total_slots += ids.len;
+        for (counts) |n| {
+            if (n == 0) continue;
+            self.unique_experts += 1;
+            self.hits[@min(n, 4) - 1] += 1;
+        }
+    }
+
+    fn record(self: *RouteStats, rows: usize, idx: A) !void {
+        // The fallback router returns i32. A GPU cast here would be absent from the dry plan.
+        try mlx.check(mlx.mlx_array_eval(idx));
+        const ids: []const u32 = if (mlx.mlx_array_dtype(idx) == .int32)
+            @ptrCast(try mlx.hostResult(i32, idx, null))
+        else
+            try mlx.hostResult(u32, idx, null);
+        self.add(rows, ids);
+        if (self.visits == 640) {
+            self.report();
+            self.* = .{ .counts = self.counts };
+        }
+    }
+
+    fn report(self: *const RouteStats) void {
+        log.info("[dsv41-route-stats] visits={d} total_rows={d} total_slots={d} unique_experts={d} hits_eq_1={d} hits_eq_2={d} hits_eq_3={d} hits_ge_4={d}\n", .{
+            self.visits, self.total_rows, self.total_slots, self.unique_experts, self.hits[0], self.hits[1], self.hits[2], self.hits[3],
+        });
+    }
+};
+
 fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     const gpa = m.gpa;
     if (p.tail) |t| if (li == m.ced_split.?) {
@@ -4390,14 +4491,11 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         try evalAll(ev.items);
         return .{ .unres = new_unres, .committed = true };
     }
-    // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers on full-resident
-    // loads; streamed loads coalesce runs of 12 consecutive resident layers (`residentRidesCB`, e.g. Loop-3 core 24..35)
-    // into one CB per core pass. When `tp.on()`, `tp.sum` already commits at Attention and MoE, so skip the trailing
-    // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
+    // Streamed runs retain their core boundaries. TP already submits at both reductions.
     const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end = activeLoopCoreEnd(m);
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else residentRidesCB(m.cfg.layers, li, L)) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
         return .{ .unres = null, .committed = false };
     }
     // On Cooler, skip the redundant trailing `asyncEval` when either:
@@ -4927,4 +5025,44 @@ pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []con
         pre = try sc.keep(out.pre);
         try evalAll(&.{ x, pre });
     }
+}
+
+// Compile-time unit checks keep these pure scheduling and counting contracts next to
+// the model without requiring a Metal device or a model fixture.
+comptime {
+    for (1..68) |layers| {
+        if (residentRidesCB(layers, layers - 1, 1) or residentRidesCB(layers, layers - 1, NARROW_ROWS + 1))
+            @compileError("final resident layer must submit");
+    }
+    for (0..64) |visit| {
+        const li = if (visit < 36) visit else if (visit < 60) 24 + (visit - 36) % 12 else visit - 24;
+        const flush = switch (visit) {
+            0, 3, 15, 31, 43, 55, 63 => true,
+            else => false,
+        };
+        if (residentRidesCB(40, li, NARROW_ROWS) == flush or residentRidesCB(40, li, 1) == flush)
+            @compileError("unexpected resident loop flush boundary");
+        if (residentRidesCB(40, li, NARROW_ROWS + 1) != (li != 0 and li % 4 != 3))
+            @compileError("unexpected wide resident flush boundary");
+    }
+}
+
+comptime {
+    @setEvalBranchQuota(4000);
+    var counts: [384]u32 = undefined;
+    var stats: RouteStats = .{ .counts = &counts };
+    stats.add(5, &.{ 383, 1, 383, 1, 383, 2, 383, 2, 1, 0 });
+    stats.add(4, &.{ 383, 1, 2, 0 });
+    if (stats.visits != 2 or stats.total_rows != 9 or stats.total_slots != 14 or
+        stats.unique_experts != 8 or !std.mem.eql(u64, &stats.hits, &.{ 5, 1, 1, 1 }))
+        @compileError("unexpected per-visit routed expert multiplicities");
+}
+
+comptime {
+    var counts: [385]u32 = undefined;
+    var wide: RouteStats = .{ .counts = &counts };
+    wide.add(4, &.{ 384, 0, 384, 0 });
+    wide.add(4, &.{ 1, 385, 1, 1 });
+    if (wide.visits != 1 or wide.total_slots != 4 or wide.unique_experts != 2 or wide.hits[1] != 2)
+        @compileError("count valid experts above 383 and reject invalid visits atomically");
 }

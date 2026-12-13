@@ -9,6 +9,8 @@ const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
+const metal = @import("metal.zig");
+const timeline = @import("timeline_trace.zig");
 const io_util = @import("io_util.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
@@ -62,6 +64,212 @@ fn chunkRoom(xfm: *Trunk, ctx: *const ForwardCtx, config: *const model_mod.Model
 pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
+
+/// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
+pub const PACKED_GROUP_MIN_ROWS: usize = 2;
+/// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
+/// pre-allocated `decode_logits_fixed` (`>= 16`) and `hidden_fixed` (`>= 16`) rings never exhaust under concurrent decode.
+pub const PACKED_GROUP_MAX_ROWS: usize = @min(trunk.MAX_BATCH_ROWS, @import("prefill_rows.zig").GROUP_MAX_ROWS);
+/// The most uncached tokens a prompt brings to a packed group: its whole prefill must be one joint chunk span plus
+/// its snapshot-backoff tail, so the group is a short text-only prompt by construction.
+pub const PACKED_GROUP_MAX_TAIL: usize = 2048;
+
+pub fn canPackRows(n: usize) bool {
+    return n >= PACKED_GROUP_MIN_ROWS;
+}
+
+/// One prompt in a packed prefill group: what it asked for (`chunk`/`tail` token spans, `cp_pos` the snapshot taken
+/// between the joint forwards) and, after the joint forwards, its `PrefilledRow` of span logits/hiddens.
+pub const PackedRow = struct {
+    job: ?*PrefillJob = null,
+    chunk: []const i32 = &.{},
+    tail: []const i32 = &.{},
+    cp_pos: ?usize = null,
+    prefilled: model_handle.PrefilledRow = .{},
+    checkpoint: ?SSMCheckpoint = null,
+
+    pub fn canShareCheckpoint(row: *const PackedRow, write_through: bool) bool {
+        // The suffix runs before the job can stage the point. Its ring writes must not mutate that point.
+        return write_through and row.tail.len == 0;
+    }
+
+    /// The checkpoint taken between the joint forwards, if it is the one asked for.
+    pub fn takeCheckpoint(row: *PackedRow, pos: usize) ?SSMCheckpoint {
+        const cp = row.checkpoint orelse return null;
+        if (cp.pos != pos) return null;
+        row.checkpoint = null;
+        return cp;
+    }
+
+    pub fn deinit(row: *PackedRow, allocator: std.mem.Allocator) void {
+        row.prefilled.deinit();
+        if (row.checkpoint) |*cp| cp.deinit(allocator);
+        row.checkpoint = null;
+        row.job = null;
+    }
+};
+
+/// The group of short prompts the scheduler prefills together now (inference thread only). Each member's `PrefillJob`
+/// arrives at its chunk loop (`PackedGroup.arrive`); the last arrival runs the joint forwards and every member then
+/// reads its spans/checkpoint in place of forwarding. A request that arrives meanwhile joins from the queue (the
+/// scheduler's recruit chain), up to `PACKED_GROUP_MAX_ROWS` and `max_tokens`.
+pub const PackedGroup = struct {
+    /// Monotonic generation stamped on open so a dying `PrefillJob` never touches a recycled group's slot.
+    gen: u64 = 0,
+    /// Allocator that owns checkpoints held in `rows` (never dereferences `row.job` after a member finishes).
+    allocator: ?std.mem.Allocator = null,
+    /// The members, in arrival order; each one's `job.ctx.prefilled` points at its row's spans.
+    rows: [PACKED_GROUP_MAX_ROWS]PackedRow = @splat(.{}),
+    n: usize = 0,
+    /// Total chunk and tail tokens currently enrolled in this group (bounded by `max_tokens` when non-zero).
+    chunk_tokens: usize = 0,
+    tail_tokens: usize = 0,
+    /// Maximum tokens allowed in a single joint forward (Cooler wide arena / `ids_cap`); 0 = uncapped (unit tests).
+    max_tokens: usize = 0,
+    /// The joint forwards ran (or the flush declined below `PACKED_GROUP_MIN_ROWS`): no further arrival joins.
+    done: bool = false,
+    /// The joint forwards failed; every member's arriving/peeking unit re-raises it cleanly.
+    failed: ?anyerror = null,
+
+    pub fn member(group: *const PackedGroup, job: *const PrefillJob) bool {
+        for (group.rows[0..group.n]) |*row| if (row.job == job) return true;
+        return false;
+    }
+
+    /// Resets the group storage for a new burst while advancing `gen` monotonically.
+    pub fn resetForOpen(group: *PackedGroup, max_tokens: usize) void {
+        const next_gen = group.gen +% 1;
+        group.deinit();
+        group.gen = if (next_gen == 0) 1 else next_gen;
+        group.max_tokens = max_tokens;
+    }
+
+    /// A prefill whose chunk loop is one chunk (`chunk`, possibly empty) and its tail: the remaining members prefill
+    /// now (the scheduler recruits them), then the joint forwards run (unless this arrival ended up alone), and this
+    /// row's spans arm `job.ctx.prefilled`. `recruit` is the scheduler's chain hook (null = no more members).
+    pub fn arrive(
+        group: *PackedGroup,
+        job: *PrefillJob,
+        chunk: []const i32,
+        tail: []const i32,
+        cp_pos: ?usize,
+        recruit: ?*const fn (ctx: *anyopaque) void,
+        recruit_ctx: *anyopaque,
+    ) !void {
+        if (group.done or group.n >= PACKED_GROUP_MAX_ROWS) return;
+        if (group.max_tokens > 0 and (chunk.len > group.max_tokens or tail.len > group.max_tokens or
+            (group.n > 0 and (group.chunk_tokens + chunk.len > group.max_tokens or group.tail_tokens + tail.len > group.max_tokens))))
+        {
+            return;
+        }
+        if (group.allocator == null) group.allocator = job.allocator;
+        const row = &group.rows[group.n];
+        row.* = .{ .job = job, .chunk = chunk, .tail = tail, .cp_pos = cp_pos };
+        group.n += 1;
+        group.chunk_tokens += chunk.len;
+        group.tail_tokens += tail.len;
+        if (recruit) |r| r(recruit_ctx);
+        if (!group.done) group.flush();
+        if (group.failed) |e| return e;
+        if (row.prefilled.n_spans > 0) job.ctx.prefilled = &row.prefilled;
+    }
+
+    /// Runs the joint forwards when at least `PACKED_GROUP_MIN_ROWS` prompts arrived; a lone arrival
+    /// keeps the solo path — its spans stay empty and its own forwards run as usual.
+    pub fn flush(group: *PackedGroup) void {
+        group.done = true;
+        if (!canPackRows(group.n)) return;
+        group.joint() catch |e| {
+            group.failed = e;
+            if (group.allocator) |a| for (group.rows[0..group.n]) |*row| row.deinit(a);
+        };
+    }
+
+    fn joint(group: *PackedGroup) !void {
+        const xfm = group.rows[0].job.?.xfm;
+        try group.forwardSpans(xfm, true);
+        // The snapshot a chunk loop takes at its end, before the tails move the state on: evaluate all SSM + QSA
+        // state arrays, then capture checkpoints.
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (group.rows[0..group.n]) |*row| if (row.cp_pos != null) if (row.job.?.ctx.ssm_entries) |es| {
+            for (es) |*e| {
+                if (e.initialized) @import("ssm_cache.zig").appendEvalArrays(vec, e);
+            }
+        };
+        if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
+        for (group.rows[0..group.n]) |*row| if (row.cp_pos) |pos| {
+            const j = row.job.?;
+            row.checkpoint = try generate_mod.capturePrefillCheckpoint(j.allocator, xfm, &j.ctx, j.arch_request, pos, row.canShareCheckpoint(j.options.write_through_hook != null));
+        };
+        try group.forwardSpans(xfm, false);
+    }
+
+    /// One joint forward over every row's chunk (or tail) span.
+    fn forwardSpans(group: *PackedGroup, xfm: *Trunk, is_chunk: bool) !void {
+        const arch_sched = @import("arch/sched.zig");
+        var spans: [PACKED_GROUP_MAX_ROWS][]const i32 = undefined;
+        var ctxs: [PACKED_GROUP_MAX_ROWS]*ForwardCtx = undefined;
+        var rows: [PACKED_GROUP_MAX_ROWS]*model_handle.PrefilledRow = undefined;
+        var m: usize = 0;
+        var total: usize = 0;
+        for (group.rows[0..group.n]) |*row| {
+            const ids = if (is_chunk) row.chunk else row.tail;
+            if (ids.len == 0) continue;
+            spans[m] = ids;
+            ctxs[m] = &row.job.?.ctx;
+            rows[m] = &row.prefilled;
+            m += 1;
+            total += ids.len;
+        }
+        if (m == 0) return;
+        const alloc = group.rows[0].job.?.allocator;
+        const flat = try alloc.alloc(i32, total);
+        defer alloc.free(flat);
+        var pos: usize = 0;
+        for (spans[0..m]) |ids| {
+            @memcpy(flat[pos .. pos + ids.len], ids);
+            pos += ids.len;
+        }
+        const flat_shape = [_]c_int{ 1, @intCast(total) };
+        const flat_arr = try generate_mod.idsArray(xfm, flat.ptr, &flat_shape);
+        defer _ = mlx.mlx_array_free(flat_arr);
+        var tokens: [PACKED_GROUP_MAX_ROWS]mlx.mlx_array = undefined;
+        var made: usize = 0;
+        defer for (tokens[0..made]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var cur: c_int = 0;
+        for (spans[0..m], 0..) |ids, i| {
+            const len: c_int = @intCast(ids.len);
+            tokens[i] = mlx.mlx_array_new();
+            made += 1;
+            try mlx.check(mlx.mlx_slice(&tokens[i], flat_arr, &.{ 0, cur }, 2, &.{ 1, cur + len }, 2, &.{ 1, 1 }, 2, xfm.s));
+            cur += len;
+        }
+        // Chunk spans are never sampled: skip lm_head so they save a projection and zero decode_logits_fixed slots.
+        if (is_chunk) for (ctxs[0..m]) |c| {
+            c.skip_lm_head = true;
+        };
+        defer if (is_chunk) for (ctxs[0..m]) |c| {
+            c.skip_lm_head = false;
+        };
+        try arch_sched.forwardPrefillRows(xfm, tokens[0..m], ctxs[0..m], rows[0..m]);
+    }
+
+    pub fn deinit(group: *PackedGroup) void {
+        const saved_gen = group.gen;
+        if (group.allocator) |a| {
+            for (group.rows[0..group.n]) |*row| row.deinit(a);
+        } else {
+            for (group.rows[0..group.n]) |*row| {
+                row.prefilled.deinit();
+                row.job = null;
+            }
+        }
+        group.* = .{ .gen = saved_gen };
+    }
+};
 
 pub const VisionChunking = struct {
     vision_chunked: bool,
@@ -152,6 +360,11 @@ pub const PrefillJob = struct {
     dflash_ctx: ?dflash_mod.DflashCtx,
     dfl_out_buf: []mlx.mlx_array,
     dfl_cl: model_handle.CaptureLayers,
+
+    /// This prompt's row in the packed group it joined, if any (its spans/checkpoint are read in place of forwarding).
+    packed_row: ?*PackedRow = null,
+    /// Generation of the `PackedGroup` that owns `packed_row` (guards `deinit` against recycled group slots).
+    packed_row_gen: u64 = 0,
 
     trace_enabled: bool,
     chunk_peak: bool,
@@ -543,6 +756,27 @@ pub const PrefillJob = struct {
             self.phase = .prefix_done;
             return .done;
         }
+        // Packed prefill: this prompt's whole chunk loop is one joint span. The first step arrives at the group
+        // (which runs the remaining members' units and the joint forwards) and then reads its span in place of
+        // forwarding; `closePrefix`/`finish` likewise read their checkpoint/tail from the row. A group that declines
+        // below `PACKED_GROUP_MIN_ROWS` leaves `ctx.prefilled` null and the solo path below runs unchanged; a joint
+        // forward error propagates cleanly so we never run solo over partially-mutated KV/SSM state.
+        if (self.packed_row == null) if (self.options.packed_group) |raw_group| {
+            const group: *PackedGroup = @ptrCast(@alignCast(raw_group));
+            if (!group.done and !group.member(self)) {
+                const cp_pos: ?usize = if (self.want_ssm_cp and self.loop_end > 0 and prefix_arch.restorableCheckpoint(self.arch_request, self.loop_end + self.ssm_cp_offset)) blk: {
+                    const final_abs = self.loop_end + self.ssm_cp_offset;
+                    const already_have = self.ssm_checkpoints.items.len > 0 and self.ssm_checkpoints.items[self.ssm_checkpoints.items.len - 1].pos == final_abs;
+                    break :blk if (already_have) null else final_abs;
+                } else null;
+                try group.arrive(self, self.ids_i32[self.pos..self.loop_end], self.ids_i32[self.loop_end..self.prompt_ids.len], cp_pos, self.options.packed_recruit, self.options.packed_recruit_ctx);
+                for (group.rows[0..group.n]) |*row| if (row.job == self) {
+                    self.packed_row = row;
+                    self.packed_row_gen = group.gen;
+                    break;
+                };
+            }
+        };
         if (self.pos < self.loop_end) {
             try self.forwardChunk(cap);
             if (self.pos < self.loop_end) return .more;
@@ -639,7 +873,10 @@ pub const PrefillJob = struct {
         // (pos + offset), so the saved snapshot list is correct for
         // the full prompt, not the truncated tail.
         const step_chunk = stepChunkWidth(self.cur_chunk, cap);
-        const end = if (self.arch_request != null)
+        // A packed prompt's chunk loop is its one joint span: the arrival already computed it, so the end is the
+        // loop end regardless of the width this step would have taken solo.
+        const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
+        const end = if (pack_end) |pe| pe else if (self.arch_request != null)
             prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             self.cutAtTurn(self.pos, prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive));
@@ -680,6 +917,13 @@ pub const PrefillJob = struct {
             for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
         };
         // No row of a chunk before the tail is sampled: MLX never evaluates its logits, an eager engine would.
+        timeline.registerMainThread();
+        const prev_pp = mlx.engine.setPassPhase(.{
+            .kind = .prefill,
+            .active_slots = 1,
+            .total_rows = @intCast(@min(chunk_len, std.math.maxInt(u16))),
+        });
+        defer _ = mlx.engine.setPassPhase(prev_pp);
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
         const chunk_logits = if (self.mtp_active) blk: {
@@ -786,7 +1030,9 @@ pub const PrefillJob = struct {
         // already-resident state.
         const abs_end_for_cp2 = end + self.ssm_cp_offset;
         if (self.pointAt(abs_end_for_cp2) and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
-            const cp = try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
+            // A packed suffix has already advanced the live state past this stride boundary.
+            const packed_cp = if (self.packed_row) |row| row.takeCheckpoint(abs_end_for_cp2) else null;
+            const cp = packed_cp orelse try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
             self.ssm_checkpoints.append(allocator, cp) catch |e| {
                 var doomed = cp;
                 doomed.deinit(allocator);
@@ -873,8 +1119,10 @@ pub const PrefillJob = struct {
                 // evaluated it at every chunk boundary. The final chunk
                 // may have been a stride-aligned one (already evaluated)
                 // or a partial tail (also evaluated). The snapshot is a
-                // cheap refcount-share.
-                const cp = try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, final_abs, options.write_through_hook != null);
+                // cheap refcount-share. A packed prompt's snapshot was taken
+                // between the joint forwards (`PackedRow.takeCheckpoint`).
+                const packed_cp: ?SSMCheckpoint = if (self.packed_row) |row| row.takeCheckpoint(final_abs) else null;
+                const cp = packed_cp orelse try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, final_abs, options.write_through_hook != null);
                 self.ssm_checkpoints.append(allocator, cp) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -951,6 +1199,13 @@ pub const PrefillJob = struct {
         errdefer if (self.dflash_active) {
             for (self.dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
         };
+        // When packed prefill already ran the tail span, `forwardWithCaptureAll`/`forwardWithCapture`
+        // set `ctx.capture_hidden`/`ctx.capture_hidden_all` and `forwardWith` reads them from `ctx.prefilled`.
+        timeline.registerMainThread();
+        const tail_rows: u16 = @intCast(@min(self.prompt_ids.len -| self.final_start, std.math.maxInt(u16)));
+        const prev_tail_pp = mlx.engine.setPassPhase(.{ .kind = .prefill, .active_slots = 1, .total_rows = tail_rows });
+        defer _ = mlx.engine.setPassPhase(prev_tail_pp);
+        defer timeline.recordMemSnapshot("prefill_done", metal.allocatedBytes(), 0, 0, 0);
         const raw_logits = if (tail_mtp_capture) blk: {
             has_captured_hidden = true;
             break :blk try xfm.forwardWithCaptureAll(ctx, last_input, &captured_hidden, &tail_hidden_all);
@@ -1006,12 +1261,12 @@ pub const PrefillJob = struct {
                 a.* = .{ .ctx = null };
             }
         }
-        // Slice to the last position when the span is longer than one token,
-        // so downstream sampling/grammar paths see the classic shape.
-        const logits = if (tail_len == 1) raw_logits else blk: {
+        // Slice to the last position when the returned logits span more than one row,
+        // copying into a decode-sized fixed ring so wide/final-span logits buffers release immediately.
+        const lshape = mlx.getShape(raw_logits);
+        const logits = if (tail_len == 1 or lshape[1] == 1) raw_logits else blk: {
             defer _ = mlx.mlx_array_free(raw_logits);
             held = .{ .ctx = null };
-            const lshape = mlx.getShape(raw_logits);
             const glue = try arch_cooler.beginGlue(xfm);
             errdefer glue.abort();
             var sliced = mlx.mlx_array_new();
@@ -1325,6 +1580,18 @@ pub const PrefillJob = struct {
 
     pub fn deinit(self: *PrefillJob) void {
         const allocator = self.allocator;
+        // Release any untaken packed-group spans/checkpoint if this job aborted or was cancelled mid-group,
+        // unpinning Cooler fixed-ring slots and allowing `closePackedGroupIfDone` to close the group cleanly.
+        if (self.packed_row) |row| {
+            self.ctx.prefilled = null;
+            if (self.options.packed_group) |raw_group| {
+                const group: *PackedGroup = @ptrCast(@alignCast(raw_group));
+                if (group.gen == self.packed_row_gen and row.job == self) {
+                    row.deinit(allocator);
+                }
+            }
+            self.packed_row = null;
+        }
         if (self.dfl_out_buf.len > 0) {
             allocator.free(self.dfl_out_buf);
             self.dfl_out_buf = &.{};

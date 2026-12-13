@@ -1,5 +1,6 @@
 threadgroup float t_m[8][8];
-auto stage = [&](int L, int D, int chunks) {
+// Inline both widths so the compiler sees constant chunk counts and can promote hv.
+auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 #pragma clang fp contract(off)
 const uint role = threadgroup_position_in_grid.x;
 const int l0 = int(threadgroup_position_in_grid.y) * RBLK;
@@ -9,9 +10,7 @@ if (int(role) < RBLK) {
   const int l = l0 + int(role);
   if (l >= L) return;
   const size_t x_off = size_t(l) * 4 * D;
-  float cp[4];
-  #pragma clang loop unroll(full)
-  for (int j = 0; j < 4; ++j) cp[j] = cpre[l * 4 + j];
+  const float4 cp = *(const device float4*)(cpre + l * 4);
   float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
   float hv[8][4];
   #pragma clang loop unroll(full)

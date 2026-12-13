@@ -1,11 +1,3 @@
-/* ============================================================================
-   Board Workers Module (`src/webui/js/board_workers.js`)
-   Table-only 1.10 Workers Fleet view built on `SushiUI.DataTable`,
-   `PixelAvatar` (64x64@2x), `StatusPill`, `MeterBar`, and `ActionButton`.
-   Supports live inline `max_turns` editing (preserved via `preserveKey`),
-   manual context compaction, Pause/Resume, Abort -> Delete, Clear Ended, and
-   emergency Abort All, with graceful degradation on older backends.
-   ============================================================================ */
 (() => {
   "use strict";
 
@@ -32,13 +24,14 @@
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
   }
 
-  /** Compact active time: `HH:MM` below 24h, `Dd Hh` up to 98d, then capped `99d`; `—` when unavailable. */
   function formatActiveTime(sec) {
     const s = activeSecOrNull(sec);
     if (s === null) return "—";
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`;
     const totalMin = Math.floor(s / 60);
     if (totalMin < 24 * 60) {
-      return `${String(Math.floor(totalMin / 60)).padStart(2, "0")}:${String(totalMin % 60).padStart(2, "0")}`;
+      return `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`;
     }
     const days = Math.floor(totalMin / (24 * 60));
     if (days >= 99) return "99d";
@@ -50,12 +43,11 @@
     if (s === null) return "Active time unavailable";
     const totalMin = Math.floor(s / 60);
     const days = Math.floor(totalMin / (24 * 60));
-    const hours = Math.floor((totalMin % (24 * 60)) / 60);
-    const mins = totalMin % 60;
-    if (days >= 99) return `Active time: ${days}d ${hours}h (capped at 99d)`;
-    if (days >= 1) return `Active time: ${days}d ${hours}h`;
-    if (hours >= 1) return `Active time: ${hours}h ${mins}m`;
-    return `Active time: ${mins}m ${s % 60}s`;
+    if (days >= 99) {
+      const hours = Math.floor((totalMin % (24 * 60)) / 60);
+      return `Active time: ${days}d ${hours}h (capped at 99d)`;
+    }
+    return `Active time: ${formatActiveTime(s)}`;
   }
 
   function sanitizeStateSlug(raw) {
@@ -315,8 +307,6 @@
       render(lastWorkers, coordOnline);
       try {
         if (state === "paused") {
-          // Resume a paused worker via /resume (graceful fallback to /pause {resume:true} or board wake post
-          // only when the endpoint itself is missing on an older build, never on WorkerNotFound 404).
           let resp = await ctx.api("/api/board/workers/resume", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -351,7 +341,6 @@
           ctx.afterWorkerMutation(wid);
           return;
         }
-        // Pause active worker (fall back to non-terminating abort only if /pause route is missing).
         let resp = await ctx.api("/api/board/workers/pause", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -524,7 +513,6 @@
         });
         const raw = await resp.text();
         if (isMissingEndpoint404(resp.status, raw)) {
-          // Graceful fallback: abort each active worker individually.
           await Promise.all(activeIds.map((wid) => ctx.api("/api/board/workers/abort", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -710,7 +698,6 @@
         actions: colOf("actions"),
       };
 
-      // 1. Worker cell persistent controllers
       const avatar = UI.PixelAvatar.create({ name: "worker", size: 22, dead: false });
       const pickNameSpan = UI.el("span", { class: "bw-worker-btn-name mono" });
       const pickBtn = UI.el("button", {
@@ -733,11 +720,9 @@
       );
       if (cols.worker) cols.worker.replaceChildren(workerCell);
 
-      // 2. Model cell
       const modelSpan = UI.el("span", { class: "bw-model-name mono" });
       if (cols.model) cols.model.replaceChildren(modelSpan);
 
-      // 3. Activity cell
       const stPill = UI.StatusPill.create({ label: "", tone: "neutral", dot: "off", mono: true });
       stPill.el.classList.add("bw-state-pill");
       const toolChip = UI.el("span", { class: "bw-tool-chip mono" });
@@ -745,7 +730,6 @@
       const actCell = UI.el("div", { class: "bw-activity-cell" }, stPill.el);
       if (cols.activity) cols.activity.replaceChildren(actCell);
 
-      // 4. Context cell
       const compactionsPill = UI.StatusPill.create({ label: "", tone: "neutral", mono: true });
       const compactBtn = UI.ActionButton.create({
         label: "Compact",
@@ -770,7 +754,6 @@
       const tokLeft = UI.el("span", { class: "bw-tokens-cell num" });
       const tokWrap = UI.el("div", { class: "ui-meter-head" }, tokLeft);
 
-      // 6. Actions cell
       const mentionBtn = UI.el("button", {
         type: "button",
         class: "bw-act-btn",
@@ -898,8 +881,6 @@
       const nextRowCls = "bw-row state-" + stateSlug + (lastError ? " has-error" : "") + (isLogActive ? " log-active" : "");
       if (tr.className !== nextRowCls) tr.className = nextRowCls;
 
-      // 1. Worker cell: single crisp line — 22px PixelAvatar + @name + Full Access/Read Only pill
-      //    (+ inline stall badge >120s). cwd/worktree live in the hover tooltip only.
       if (ui.cols.worker) {
         ui.avatar.update({ name, size: 22, dead, title: `Pixel avatar · @${name}` });
         UI.patchText(ui.pickNameSpan, "@" + name);
@@ -933,7 +914,6 @@
           ui.stallPill.el.remove();
         }
 
-        // External (out-of-process) workers: subtle EXT tag next to the name.
         if (isExternal) {
           ui.extPill.update({ label: "EXT", tone: "info", title: "External worker: registered out-of-process, reports via heartbeat" });
           if (ui.extPill.el.parentNode !== ui.topRow) ui.topRow.appendChild(ui.extPill.el);
@@ -942,13 +922,11 @@
         }
       }
 
-      // 2. Model cell
       if (ui.cols.model) {
         UI.patchText(ui.modelSpan, modelDisplay);
         UI.patchAttr(ui.modelSpan, "title", modelFull || modelDisplay);
       }
 
-      // 3. State & Activity cell
       if (ui.cols.activity) {
         const displayState = compactingState ? "compacting" : state;
         const displayStateSlug = sanitizeStateSlug(displayState);
@@ -1029,7 +1007,6 @@
         }
       }
 
-      // 4. Context cell (MeterBar 42k / 128k · 33% + C:N + inline Compact button)
       if (ui.cols.context) {
         const hasPtok = Number.isFinite(ptok) && ptok > 0;
         const hasCtok = Number.isFinite(ctok) && ctok > 0;
@@ -1089,7 +1066,6 @@
             max: meterUsePct ? 100 : maxCtx,
           });
         } else {
-          // Graceful degradation when server does not report max_context_tokens.
           const kvPct = hasPtok && Number.isFinite(cached) && cached > 0
             ? Math.min(100, Math.round((cached / ptok) * 100))
             : null;
@@ -1112,7 +1088,6 @@
         }
       }
 
-      // 5. Turns / Budget cell (preserved during inline editing!)
       const turnsTd = ui.cols.turns;
       if (turnsTd) {
         const turnsSig = `${wid}|${name}|${state}|${ts.turns}|${ts.burst}|${ts.budget}|${ts.maxTurns}|${isEditing ? 1 : 0}|${pendingBudget ? 1 : 0}`;
@@ -1128,7 +1103,6 @@
         }
       }
 
-      // 5b. Active time cell (keyed by formatted text: no DOM churn between minute ticks)
       if (ui.cols.active) {
         if (!ui.activeSpan) {
           ui.activeSpan = UI.el("span", { class: "bw-active num" });
@@ -1140,7 +1114,6 @@
         UI.patchAttr(ui.activeSpan, "title", formatActiveTooltip(w.active_sec));
       }
 
-      // 6. Actions cell (@ + Pause/Resume + Abort -> Delete once ended)
       if (ui.cols.actions) {
         const busy = pendingAction || off;
         UI.patchAttr(ui.mentionBtn, "title", `Insert @${name} into board composer`);

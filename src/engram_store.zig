@@ -461,6 +461,17 @@ pub const RowCache = struct {
         return n *| (@as(u64, wl) + @as(u64, sl) + 8) +| doorkeeperBytesFor(n);
     }
 
+    // Commit the budgeted payload at load so random cold fills don't fault it in.
+    // The allocator can return a partial first page. Only inserted rows are readable.
+    fn touchPages(payload: []u8) void {
+        if (payload.len == 0) return;
+        const page = std.heap.pageSize();
+        const bytes: [*]volatile u8 = payload.ptr;
+        bytes[0] = 0;
+        var offset = page - @intFromPtr(payload.ptr) % page;
+        while (offset < payload.len) : (offset += page) bytes[offset] = 0;
+    }
+
     pub fn init(gpa: std.mem.Allocator, rows: u64, wl: u32, sl: u32) !RowCache {
         const n: usize = @intCast(rows / WAYS * WAYS);
         if (n == 0) return error.EngramRowCacheEmpty;
@@ -498,6 +509,8 @@ pub const RowCache = struct {
         if (sl > 0) self.s = try gpa.alloc(u8, n * @as(usize, sl));
         self.filter = try gpa.alloc(u64, filter_words);
         @memset(self.filter, 0);
+        touchPages(self.w);
+        touchPages(self.s);
         return self;
     }
 
@@ -1230,6 +1243,59 @@ pub const RowCache = struct {
         };
     }
 
+    // The caller holds the cache lock across the join. Each worker owns a contiguous
+    // output range and records slots in the existing miss buffer. Replay hits in
+    // order so duplicate rows across workers get exactly the serial LFU and tick.
+    fn lookupWideLocked(self: *RowCache, parts: usize, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
+        const Gather = struct {
+            cache: *const RowCache,
+            ids: []const u32,
+            w: []u8,
+            s: []u8,
+            slots: []u32,
+            ram: []const u8,
+            dim: usize,
+            limit: usize,
+
+            fn run(g: *const @This(), part: usize, count: usize) void {
+                const c = g.cache;
+                const bounds = partBounds(0, g.ids.len, part, count);
+                for (bounds.lo..bounds.hi) |i| {
+                    if (i + PREFETCH_DIST < bounds.hi) c.prefetchKeySet(g.ids[i + PREFETCH_DIST]);
+                    const id = g.ids[i];
+                    const slot = c.find(id) orelse {
+                        g.slots[i] = EMPTY;
+                        continue;
+                    };
+                    if (c.sl > 0) {
+                        io_util.fastCopy(g.s[i * c.sl ..][0..c.sl], c.s[slot * c.sl ..][0..c.sl]);
+                    } else if (g.dim > 0) {
+                        if (id >= g.limit) {
+                            g.slots[i] = EMPTY;
+                            continue;
+                        }
+                        io_util.fastCopy(g.s[i * g.dim ..][0..g.dim], g.ram[id * g.dim ..][0..g.dim]);
+                    }
+                    if (c.wl > 0) io_util.fastCopy(g.w[i * c.wl ..][0..c.wl], c.w[slot * c.wl ..][0..c.wl]);
+                    g.slots[i] = @intCast(slot);
+                }
+            }
+        };
+        const ram = scales_ram orelse &.{};
+        const gather: Gather = .{ .cache = self, .ids = ids, .w = w, .s = s, .slots = missed, .ram = ram, .dim = sdim, .limit = if (sdim > 0) ram.len / sdim else 0 };
+        fanOut(parts, &gather, Gather.run);
+        var k: usize = 0;
+        for (missed[0..ids.len], 0..) |slot, i| {
+            if (slot == EMPTY) {
+                missed[k] = @intCast(i);
+                k += 1;
+            } else self.bump(slot);
+        }
+        self.hits += ids.len - k;
+        self.misses += k;
+        return k;
+    }
+
     /// Copies each cached row of `ids` into its row of `w` and `s`; the positions of the others go to `missed`, whose
     /// count it returns.
     pub fn lookup(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32) usize {
@@ -1240,6 +1306,10 @@ pub const RowCache = struct {
     pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?[]const u8, sdim: u32) usize {
         self.lock();
         defer self.unlock();
+        const parts = hostParts(ids.len);
+        if (parts > 1 and missed.len >= ids.len and self.keys.len <= EMPTY) {
+            return self.lookupWideLocked(parts, ids, w, s, missed, scales_ram, sdim);
+        }
         if (self.keys.len >= PREFETCH_MIN_KEYS and ids.len > PREFETCH_DIST) {
             return self.lookupWithScalesLocked(true, ids, w, s, missed, scales_ram, sdim);
         }
@@ -1544,15 +1614,22 @@ pub const PrefetchNode = struct {
     next: ?*PrefetchNode = null,
     pool: ?*ReadPool = null,
     core: ?*PoolCore = null,
+    /// `true`: queued ahead of normal jobs (an imminent span's prefetch); the queue is stable,
+    /// so FIFO holds within each class and results (row bytes) are unchanged either way.
+    priority: bool = false,
 };
 
 /// Generic per-part worker callback for `PoolCore.runTasks` / `ReadPool.runTasks`.
 pub const TaskFn = *const fn (ctx: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) bool;
 pub const StopFn = *const fn (ctx: *anyopaque) bool;
 
+/// Max concurrent prefetch runners per `PoolCore`: enough for an imminent-span job plus a
+/// warm/ahead job to overlap, bounded so stray `part_busy` serialization stays cheap.
+pub const PF_WORKERS_MAX: usize = 4;
+
 /// Ref-counted worker group behind `ReadPool`. Swapped out on timeout so a Darwin kernel-blocked
 /// `pread` can be quarantined without wedging callers, `Prefetch.finish`, or `ReadPool.destroy`.
-/// Both the async prefetch thread and parallel part workers spawn lazily on first demand.
+/// Both the async prefetch runners and parallel part workers spawn lazily on first demand.
 pub const PoolCore = struct {
     // Contended ref-count and independent lock heads isolated at `2 * cache_line` ahead of the
     // `cache_line`-aligned `gpa` sentinel so Zig's unstable alignment sort can never pack
@@ -1570,7 +1647,17 @@ pub const PoolCore = struct {
     pf_head: ?*PrefetchNode = null,
     pf_tail: ?*PrefetchNode = null,
     pf_stop: bool = false,
-    pf_thread: ?std.Thread = null,
+    /// All lazy `pfWorkerMain` runners on this queue (spawned in `submitPrefetch`): one runner
+    /// serialized every joined prefetch FIFO, so L1 (needed after layer 0 only) waited behind
+    /// L14 and any warm/ahead job queued ahead of it (c=4: L1 p95 5.2 ms vs L14's 49 ms total).
+    pf_threads: [PF_WORKERS_MAX]?std.Thread = @splat(null),
+    n_pf_workers: usize = 0,
+    /// Runners currently inside `run_body` on this queue (guarded by `pf_mu`). A submit spawns one
+    /// more runner iff every existing runner is busy: queue-nonempty is the wrong signal because a
+    /// runner pops its job before running it, so a lone busy runner leaves `pf_head == null` while
+    /// the next submit must still overlap instead of queueing behind the running job.
+    pf_busy: usize = 0,
+    pf_started_for_test: std.atomic.Value(u64) = .init(0),
 
     part_cv: std.Io.Condition = .init,
     part_done_cv: std.Io.Condition = .init,
@@ -1602,7 +1689,7 @@ pub const PoolCore = struct {
 
     pub fn create(gpa: std.mem.Allocator) !*PoolCore {
         const self = try gpa.create(PoolCore);
-        // 1 ref for `ReadPool`; `pf_thread` and part workers each retain their own ref when lazily spawned.
+        // 1 ref for `ReadPool`; each `pfWorkerMain` runner and part worker retains its own ref when lazily spawned.
         self.* = .{ .gpa = gpa, .refs = .init(1) };
         return self;
     }
@@ -1644,19 +1731,20 @@ pub const PoolCore = struct {
     pub fn shutdownAndJoin(self: *PoolCore) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         var drained: ?*PrefetchNode = null;
-        const pf_t: ?std.Thread = blk: {
+        var pf_ts: [PF_WORKERS_MAX]?std.Thread = @splat(null);
+        {
             self.pf_mu.lockUncancelable(io);
             defer self.pf_mu.unlock(io);
             self.pf_stop = true;
             drained = self.drainQueueLocked();
-            const t = self.pf_thread;
-            self.pf_thread = null;
+            pf_ts = self.pf_threads;
+            self.pf_threads = @splat(null);
+            self.n_pf_workers = 0;
             self.pf_cv.broadcast(io);
             self.pf_done_cv.broadcast(io);
-            break :blk t;
-        };
+        }
         releaseDrained(drained);
-        if (pf_t) |t| t.join();
+        for (pf_ts) |t| if (t) |th| th.join();
 
         var to_join: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null);
         const n: usize = blk: {
@@ -1677,19 +1765,20 @@ pub const PoolCore = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.quarantined.store(true, .release);
         var drained: ?*PrefetchNode = null;
-        const pf_t: ?std.Thread = blk: {
+        var pf_ts: [PF_WORKERS_MAX]?std.Thread = @splat(null);
+        {
             self.pf_mu.lockUncancelable(io);
             defer self.pf_mu.unlock(io);
             self.pf_stop = true;
             drained = self.drainQueueLocked();
-            const t = self.pf_thread;
-            self.pf_thread = null;
+            pf_ts = self.pf_threads;
+            self.pf_threads = @splat(null);
+            self.n_pf_workers = 0;
             self.pf_cv.broadcast(io);
             self.pf_done_cv.broadcast(io);
-            break :blk t;
-        };
+        }
         releaseDrained(drained);
-        if (pf_t) |t| t.detach();
+        for (pf_ts) |t| if (t) |th| th.detach();
 
         var to_detach: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null);
         const n: usize = blk: {
@@ -1708,9 +1797,11 @@ pub const PoolCore = struct {
 
     pub const SubmitStatus = enum { submitted, stopped, spawn_failed };
 
-    /// Submits `node` to this core's async prefetch queue, lazily spawning `pf_thread` on first use.
-    /// Returns `.stopped` if this core is stopping (quarantined or shutting down) and `.spawn_failed`
-    /// if `pf_thread` could not be spawned.
+    /// Submits `node` to this core's async prefetch queue, lazily spawning `pfWorkerMain` runners
+    /// on demand: the first runner on first use, one extra per submit while every existing runner
+    /// is busy running a job (idle runners sleep on `pf_cv`), capped at `PF_WORKERS_MAX`.
+    /// Returns `.stopped` if this core is stopping
+    /// (quarantined or shutting down) and `.spawn_failed` if no runner could be spawned.
     pub fn submitPrefetch(self: *PoolCore, node: *PrefetchNode) SubmitStatus {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pf_mu.lockUncancelable(io);
@@ -1718,21 +1809,52 @@ pub const PoolCore = struct {
             self.pf_mu.unlock(io);
             return .stopped;
         }
-        if (self.pf_thread == null) {
+        // One extra runner per submit while every existing runner is busy (avoids a spawn storm
+        // on a burst; busy-vs-total, not queue-nonempty — a runner pops its job before running
+        // it, so the queue reads empty while the next job would still serialize behind it).
+        if (self.n_pf_workers < PF_WORKERS_MAX and (self.n_pf_workers == 0 or (self.pf_busy >= self.n_pf_workers and self.n_pf_workers > 0))) {
             self.retain();
-            self.pf_thread = std.Thread.spawn(.{}, pfWorkerMain, .{self}) catch {
-                self.pf_mu.unlock(io);
+            if (std.Thread.spawn(.{}, pfWorkerMain, .{self})) |th| {
+                self.pf_threads[self.n_pf_workers] = th;
+                self.n_pf_workers += 1;
+                if (comptime builtin.is_test) _ = self.pf_started_for_test.fetchAdd(1, .monotonic);
+            } else |_| {
                 self.release();
-                return .spawn_failed;
-            };
+            }
+        }
+        if (self.n_pf_workers == 0) {
+            self.pf_mu.unlock(io);
+            return .spawn_failed;
         }
         node.vtable.retain(node);
         self.retain();
         node.core = self;
         node.next = null;
-        if (self.pf_tail) |t| t.next = node else self.pf_head = node;
-        self.pf_tail = node;
-        self.pf_cv.signal(io);
+        if (self.pf_head == null) {
+            self.pf_head = node;
+            self.pf_tail = node;
+        } else if (node.priority) {
+            // Ahead of every normal job, behind earlier priority jobs (stable within class).
+            var prev: ?*PrefetchNode = null;
+            var cur = self.pf_head;
+            while (cur) |n| {
+                if (!n.priority) break;
+                prev = n;
+                cur = n.next;
+            }
+            if (prev) |p| {
+                node.next = p.next;
+                p.next = node;
+                if (self.pf_tail == p) self.pf_tail = node;
+            } else {
+                node.next = self.pf_head;
+                self.pf_head = node;
+            }
+        } else {
+            if (self.pf_tail) |t| t.next = node else self.pf_head = node;
+            self.pf_tail = node;
+        }
+        self.pf_cv.broadcast(io);
         self.pf_mu.unlock(io);
         return .submitted;
     }
@@ -1792,11 +1914,13 @@ pub const PoolCore = struct {
             self.pf_head = node.next;
             if (self.pf_head == null) self.pf_tail = null;
             node.next = null;
+            self.pf_busy += 1;
             self.pf_mu.unlock(io);
 
             node.vtable.run_body(node, self);
 
             self.pf_mu.lockUncancelable(io);
+            self.pf_busy -= 1;
             node.vtable.mark_ended(node);
             self.pf_done_cv.broadcast(io);
             self.pf_mu.unlock(io);
@@ -1995,6 +2119,11 @@ pub const ReadPool = struct {
             if (comptime builtin.is_test) if (test_hooks.on_quarantine) |cb| cb();
             old.detachAndShutdown();
         }
+    }
+
+    /// Marks `node` an imminent-span job (see `PrefetchNode.priority`) before `submitPrefetch`.
+    pub fn markPriority(node: *PrefetchNode) void {
+        node.priority = true;
     }
 
     /// Submits `node` to the active core; returns `false` if no core/worker could be spawned.
@@ -2561,9 +2690,150 @@ pub fn readPartsFor(n: usize, disk_scales: bool) usize {
     return std.math.clamp(want, 1, @min(n, maxParThreads()));
 }
 
+/// A null result requests the adaptive page-cache probe before widening.
+pub fn wideReadParts(n: usize, disk_scales: bool, page_cache: bool) ?usize {
+    return if (page_cache) null else readPartsFor(n, disk_scales);
+}
+
+/// Latency-sensitive pooled disk reads can issue one part per unique miss.
+pub fn imminentReadParts(n: usize) usize {
+    return std.math.clamp(n, 1, maxParThreads());
+}
+
 /// Threads a 1-op/row read of `n` rows takes, caller included.
 pub fn readParts(n: usize) usize {
     return readPartsFor(n, false);
+}
+
+// ------------------------------------------------- headroom-gated page-cache / mmap gather
+
+/// Headroom the OS page-cache warm insists on beyond an `engram.Table`'s own bytes, so a warm
+/// pass never pushes a machine toward swap: the table must fit with 32 GiB to spare.
+/// Ports the proven Qwen4 `#849`/`#855` `WARM_HEADROOM_BYTES` rule to `deepseek_v41`.
+pub const WARM_HEADROOM_BYTES: u64 = 32 << 30;
+
+/// Page-aligned read-only mapping slice returned by `std.posix.mmap`.
+pub const MappedSlice = []align(std.heap.page_size_min) const u8;
+
+/// Read-only `mmap` is available on macOS and Linux; elsewhere gathers stay on `pread`.
+pub const mmap_supported = builtin.os.tag == .macos or builtin.os.tag == .linux;
+
+/// `SUSHI_ENGRAM_WARM` overrides the page-cache arm: `0` disables it, `1` forces it (tests).
+pub var engram_warm_override: ?bool = null;
+
+pub fn envEngramWarmOverride() ?bool {
+    const raw = std.c.getenv("SUSHI_ENGRAM_WARM") orelse return null;
+    return parseEnvBool(std.mem.span(raw));
+}
+
+/// Pure budget guard (explicit override, so tests never touch the process environment):
+/// a table may live in the OS page cache only when the host has the whole table plus
+/// `WARM_HEADROOM_BYTES` free. Small-RAM Macs answer `false`, so nothing warms.
+pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bool) bool {
+    if (table_bytes == 0) return false;
+    if (override) |force| return force;
+    return free_bytes > table_bytes +| WARM_HEADROOM_BYTES;
+}
+
+/// The guard with the process override (`SUSHI_ENGRAM_WARM` / test seam) applied.
+pub fn pageCacheEligible(free_bytes: u64, table_bytes: u64) bool {
+    const override = if (comptime builtin.is_test) engram_warm_override else envEngramWarmOverride();
+    if (comptime builtin.is_test) {
+        return pageCacheEligibleWithEnv(free_bytes, table_bytes, override orelse envEngramWarmOverride());
+    }
+    return pageCacheEligibleWithEnv(free_bytes, table_bytes, override);
+}
+
+pub fn tryMmap(fd: std.c.fd_t, file_len: u64) ?MappedSlice {
+    if (!mmap_supported) return null;
+    if (file_len == 0 or fd < 0) return null;
+    const len = std.math.cast(usize, file_len) orelse return null;
+    return std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch null;
+}
+
+pub fn fileLenOf(fd: std.c.fd_t) ?u64 {
+    if (fd < 0) return null;
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size <= 0) return null;
+    return @intCast(st.size);
+}
+
+/// Overflow-safe bounds-checked slice `base + r * stride` inside `map`
+/// (`null` if unmapped, overflowing, or out of bounds).
+pub fn mappedSlice(map: ?MappedSlice, base: u64, r: u64, stride: usize) ?[]const u8 {
+    const m = map orelse return null;
+    const off128 = @as(u128, base) + @as(u128, r) * @as(u128, stride);
+    const start = std.math.cast(usize, off128) orelse return null;
+    if (stride > m.len or start > m.len - stride) return null;
+    return m[start..][0..stride];
+}
+
+/// `MADV_RANDOM` on a whole mapping, best-effort: random row gathers must not drag sequential
+/// readahead behind them (Linux/macOS only).
+pub fn adviseRandomMapped(map: ?MappedSlice) void {
+    const m = map orelse return;
+    if (!mmap_supported) return;
+    _ = std.posix.madvise(@constCast(m.ptr), m.len, std.c.MADV.RANDOM) catch {};
+}
+
+/// One wide mapped gather: copies rows `ids[begin..end]` (ids gather into `out`
+/// at `dst_stride` bytes/row) through the caller's `copy_row` callback, which
+/// returns `false` on any out-of-bounds row (no fault, no partial row copy).
+pub const MapGather = struct {
+    ids: []const u32,
+    /// Caller reads this back through `copy_row`'s `dst` pointer; kept opaque.
+    out: []u8,
+    dst_stride: usize,
+    copy_ctx: *anyopaque,
+    copy_row: *const fn (ctx: *anyopaque, r: u64, dst: []u8) bool,
+
+    fn runPart(raw: *anyopaque, slot: usize, stride: usize, _: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const n = self.ids.len;
+        const begin = slot * n / stride;
+        const end = if (slot + 1 == stride) n else (slot + 1) * n / stride;
+        return self.runRange(begin, end);
+    }
+
+    pub fn runRange(self: *const MapGather, begin: usize, end: usize) bool {
+        for (self.ids[begin..end], begin..) |id, i| {
+            const dst = self.out[i * self.dst_stride ..][0..self.dst_stride];
+            if (!self.copy_row(self.copy_ctx, id, dst)) return false;
+        }
+        return true;
+    }
+};
+
+/// Minimum rows for which a mapped gather fans out across persistent readers.
+pub const MAP_PAR_MIN: usize = 512;
+/// Cap on mapped gather fan-out threads (persistent `ReadPool` workers).
+pub const MAP_PAR_THREADS: usize = 16;
+
+var cached_cpu_count = std.atomic.Value(usize).init(0);
+
+pub fn mapChunkCount(row_ids_len: usize) usize {
+    if (row_ids_len < MAP_PAR_MIN) return 1;
+    var cpu = cached_cpu_count.load(.monotonic);
+    if (cpu == 0) {
+        cpu = @max(@as(usize, 1), std.Thread.getCpuCount() catch 1);
+        cached_cpu_count.store(cpu, .monotonic);
+    }
+    // Keep the four-reader budget for small gathers, then earn another
+    // persistent reader per 4096 unique rows on wide prefill spans.
+    const readers = std.math.clamp(row_ids_len / WIDE_READ_ROWS, 4, MAP_PAR_THREADS);
+    return @min(readers, cpu, maxParThreads());
+}
+
+/// Zero-syscall parallel mapped gather over disjoint chunks of `ids` on the existing
+/// persistent `ReadPool` (zero per-call `pthread_create`/`pthread_join`, zero `runs` /
+/// `wide_preads` mutations; the caller participates as part 0). Falls back to a serial
+/// range when no pool exists. Returns `false` on the first bad row id; rows already
+/// written stay written (matching the serial gather's partial-write-on-error contract).
+pub fn runMapGather(pool: ?*ReadPool, gather: *MapGather) bool {
+    const nch = mapChunkCount(gather.ids.len);
+    if (nch <= 1) return gather.runRange(0, gather.ids.len);
+    const rp = pool orelse return gather.runRange(0, gather.ids.len);
+    return rp.runTasks(gather, MapGather.runPart, null, nch, true, null);
 }
 
 /// Sets or clears `F_NOCACHE` on `fd` on Darwin (notifying `test_hooks.on_fcntl_nocache` in test builds).
@@ -2625,6 +2895,44 @@ pub const TestHooks = struct {
     on_before_submit_prefetch: ?*const fn (pool: *ReadPool, core: *PoolCore) void = null,
 };
 pub var test_hooks: TestHooks = .{};
+
+test "engram_store wide uncached reads skip the probe and start at the configured limit" {
+    const saved = par_threads_override;
+    defer par_threads_override = saved;
+    for ([_]usize{ 64, 8 }) |limit| {
+        par_threads_override = limit;
+        for ([_]bool{ false, true }) |disk_scales| {
+            try std.testing.expectEqual(@as(?usize, limit), wideReadParts(WIDE_READ_ROWS, disk_scales, false));
+            try std.testing.expect(wideReadParts(WIDE_READ_ROWS, disk_scales, true) == null);
+        }
+    }
+}
+
+test "engram_store imminent reads expose independent misses up to the configured pool limit" {
+    const saved = par_threads_override;
+    defer par_threads_override = saved;
+    par_threads_override = 64;
+    try std.testing.expectEqual(@as(usize, 1), imminentReadParts(0));
+    try std.testing.expectEqual(@as(usize, 24), imminentReadParts(24));
+    try std.testing.expectEqual(@as(usize, 64), imminentReadParts(192));
+    par_threads_override = 8;
+    try std.testing.expectEqual(@as(usize, 8), imminentReadParts(24));
+    try std.testing.expectEqual(@as(usize, 4), readPartsFor(24, false));
+}
+
+test "engram_store RowCache pre-touches every weight and scale page before admission" {
+    const page = std.heap.pageSize();
+    const width: u32 = @intCast(page / RowCache.WAYS + 1);
+    var cache = try RowCache.init(std.testing.allocator, RowCache.WAYS, width, width);
+    defer cache.deinit();
+    try std.testing.expectEqual(RowCache.WAYS, cache.empty_slots);
+    for ([_][]const u8{ cache.w, cache.s }) |payload| {
+        try std.testing.expectEqual(@as(u8, 0), payload[0]);
+        var offset = page - @intFromPtr(payload.ptr) % page;
+        while (offset < payload.len) : (offset += page)
+            try std.testing.expectEqual(@as(u8, 0), payload[offset]);
+    }
+}
 
 test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, misses, partial sets, and EMPTY sentinel" {
     const testing = std.testing;
@@ -4143,5 +4451,305 @@ test "RowCache setIndex worst-case u32 spread and exhaustive victimScore wrappin
         const freq: u64 = packed_age >> RowCache.AGE_FREQ_SHIFT;
         const want: u64 = (dist << 8) / (freq + 1);
         try testing.expectEqual(want, RowCache.victimScore(now, packed_age));
+    }
+}
+
+test "engram_store page-cache guard: only a host with table + 32 GiB free keeps the table resident" {
+    const gib: u64 = 1 << 30;
+    const table: u64 = 20 * gib;
+    // Small-RAM Mac: never warm (zero swap/pressure).
+    try std.testing.expect(!pageCacheEligibleWithEnv(16 * gib, table, null));
+    try std.testing.expect(!pageCacheEligibleWithEnv(32 * gib, table, null));
+    // Exactly table + headroom is not enough: the guard wants room to spare.
+    try std.testing.expect(!pageCacheEligibleWithEnv(table + WARM_HEADROOM_BYTES, table, null));
+    try std.testing.expect(pageCacheEligibleWithEnv(table + WARM_HEADROOM_BYTES + 1, table, null));
+    try std.testing.expect(pageCacheEligibleWithEnv(128 * gib, table, null));
+    // An empty table never warms, whatever the host has free or whatever override asks.
+    try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, 0, null));
+    try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, 0, true));
+    // The SUSHI_ENGRAM_WARM override wins in both directions for non-empty tables.
+    try std.testing.expect(pageCacheEligibleWithEnv(0, table, true));
+    try std.testing.expect(!pageCacheEligibleWithEnv(128 * gib, table, false));
+    // Env parsing: 0/off disables, 1 forces, junk is not an override.
+    try std.testing.expectEqual(@as(?bool, false), parseEnvBool("0"));
+    try std.testing.expectEqual(@as(?bool, false), parseEnvBool("off"));
+    try std.testing.expectEqual(@as(?bool, true), parseEnvBool("1"));
+    try std.testing.expectEqual(@as(?bool, null), parseEnvBool("junk"));
+}
+
+test "engram_store page-cache guard: test seam override wins over the budget guard" {
+    const gib: u64 = 1 << 30;
+    const saved = engram_warm_override;
+    defer engram_warm_override = saved;
+    engram_warm_override = true;
+    try std.testing.expect(pageCacheEligible(0, 20 * gib));
+    engram_warm_override = false;
+    try std.testing.expect(!pageCacheEligible(128 * gib, 20 * gib));
+    engram_warm_override = null;
+    try std.testing.expect(!pageCacheEligible(16 * gib, 20 * gib));
+    try std.testing.expect(pageCacheEligible(128 * gib, 20 * gib));
+}
+
+test "engram_store mappedSlice: u128 overflow-safe bounds and OOB nulls" {
+    const backing align(std.heap.page_size_min) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const map: MappedSlice = backing[0..];
+    // In-bounds slice.
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, mappedSlice(map, 2, 0, 2).?);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, mappedSlice(map, 0, 1, 4).?);
+    // Exact-fit at the end is allowed; one past is not.
+    try std.testing.expect(mappedSlice(map, 6, 0, 2) != null);
+    try std.testing.expect(mappedSlice(map, 7, 0, 2) == null);
+    // Stride larger than the whole map.
+    try std.testing.expect(mappedSlice(map, 0, 0, 16) == null);
+    // u128 overflow guard: huge row indices never wrap into a false in-bounds hit.
+    try std.testing.expect(mappedSlice(map, 0, std.math.maxInt(u64), 512) == null);
+    try std.testing.expect(mappedSlice(map, std.math.maxInt(u64), std.math.maxInt(u64), 512) == null);
+    try std.testing.expect(mappedSlice(map, std.math.maxInt(u64), 1, 8) == null);
+    // Unmapped never faults.
+    try std.testing.expect(mappedSlice(null, 0, 0, 8) == null);
+}
+
+test "engram_store runMapGather: parallel mapped gather is bit-identical to serial pread" {
+    if (!mmap_supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    // Tiny table: 128 rows of 8 weight bytes + 1 scale byte per row, one shard file.
+    const rows: usize = 128;
+    const wl: usize = 8;
+    const sl: usize = 1;
+    const file = try a.alloc(u8, rows * wl + rows * sl);
+    defer a.free(file);
+    for (file, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    try td.dir.writeFile(io, .{ .sub_path = "table.bin", .data = file });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var pbuf2: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pbuf2, "{s}/table.bin", .{pbuf[0..root_len]});
+    pbuf2[path.len] = 0;
+    const fd = try openUncachedFd(pbuf2[0..path.len :0]);
+    defer _ = std.c.close(fd);
+    const map = tryMmap(fd, file.len) orelse return error.SkipZigTest;
+    defer std.posix.munmap(map);
+
+    const Ctx = struct {
+        map: MappedSlice,
+        rows: u64,
+        w_off: u64,
+        s_off: u64,
+        const wl2: usize = 8;
+        const sl2: usize = 1;
+        fn copy(raw: *anyopaque, r: u64, dst: []u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (r >= self.rows) return false;
+            const w = mappedSlice(self.map, self.w_off, r, wl2) orelse return false;
+            const s = mappedSlice(self.map, self.s_off, r, sl2) orelse return false;
+            @memcpy(dst[0..wl2], w);
+            @memcpy(dst[wl2..][0..sl2], s);
+            return true;
+        }
+    };
+    var ctx: Ctx = .{ .map = map, .rows = rows, .w_off = 0, .s_off = rows * wl };
+
+    const n = MAP_PAR_THREADS * WIDE_READ_ROWS + 3;
+    const ids = try a.alloc(u32, n);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i *% 1237) % rows);
+    const got = try a.alloc(u8, n * (wl + sl));
+    defer a.free(got);
+    const want = try a.alloc(u8, n * (wl + sl));
+    defer a.free(want);
+
+    // Serial reference straight off the map (also the definition of correctness).
+    for (ids, 0..) |id, i| {
+        try std.testing.expect(Ctx.copy(&ctx, id, want[i * (wl + sl) ..][0 .. wl + sl]));
+    }
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    var gather: MapGather = .{
+        .ids = ids,
+        .out = got,
+        .dst_stride = wl + sl,
+        .copy_ctx = &ctx,
+        .copy_row = Ctx.copy,
+    };
+    // Fail in the uneven tail, then reuse the same pool and output immediately.
+    const last = ids[n - 1];
+    ids[n - 1] = rows;
+    try std.testing.expect(!runMapGather(pool, &gather));
+    ids[n - 1] = last;
+    @memset(got, 0xaa);
+    try std.testing.expect(runMapGather(pool, &gather));
+    try std.testing.expectEqualSlices(u8, want, got);
+
+    // Bad row id fails cleanly (never a fault on the mapping).
+    var bad_ids = [_]u32{ 3, @intCast(rows) };
+    var bad_gather: MapGather = .{
+        .ids = &bad_ids,
+        .out = got,
+        .dst_stride = wl + sl,
+        .copy_ctx = &ctx,
+        .copy_row = Ctx.copy,
+    };
+    try std.testing.expect(!runMapGather(pool, &bad_gather));
+    try std.testing.expect(!Ctx.copy(&ctx, std.math.maxInt(u64), got[0 .. wl + sl]));
+}
+
+test "PoolCore priority prefetch: priority jobs and multiple runners overlap (c=4 L1 head-of-line)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const GateJob = struct {
+        node: PrefetchNode,
+        gate: *std.atomic.Value(bool),
+        ran: std.atomic.Value(u32) = .init(0),
+        released: *std.atomic.Value(usize),
+        ended: std.atomic.Value(bool) = .init(false),
+        refs: std.atomic.Value(u32) = .init(1),
+
+        const vtable: PrefetchVTable = .{
+            .run_body = runBody,
+            .retain = retain,
+            .release = release,
+            .mark_ended = markEnded,
+            .request_stop = requestStop,
+            .is_ended = isEnded,
+        };
+
+        fn fromNode(n: *PrefetchNode) *@This() {
+            return @fieldParentPtr("node", n);
+        }
+        fn runBody(n: *PrefetchNode, _: *PoolCore) void {
+            const self = fromNode(n);
+            _ = self.ran.fetchAdd(1, .acq_rel);
+            while (!self.gate.load(.acquire)) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+            _ = self.released.fetchAdd(1, .acq_rel);
+        }
+        fn retain(n: *PrefetchNode) void {
+            _ = fromNode(n).refs.fetchAdd(1, .monotonic);
+        }
+        fn release(n: *PrefetchNode) void {
+            const self = fromNode(n);
+            if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                if (self.node.core) |c| {
+                    self.node.core = null;
+                    c.release();
+                }
+            }
+        }
+        fn markEnded(n: *PrefetchNode) void {
+            fromNode(n).ended.store(true, .release);
+        }
+        fn requestStop(n: *PrefetchNode) void {
+            _ = n;
+        }
+        fn isEnded(n: *const PrefetchNode) bool {
+            const self: *const @This() = @fieldParentPtr("node", n);
+            return self.ended.load(.acquire);
+        }
+        fn waitRan(self: *@This()) !void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "a gated prefetch job to start" };
+            while (self.ran.load(.acquire) == 0) try wait.tick();
+        }
+        fn waitEnded(self: *@This()) !void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "a gated prefetch job to end", .limit_ms = 5000 };
+            while (!self.ended.load(.acquire)) try wait.tick();
+        }
+    };
+
+    const pool = try ReadPool.create(a);
+    const core = pool.core.?;
+
+    var gate = std.atomic.Value(bool).init(false);
+    var released = std.atomic.Value(usize).init(0);
+
+    var blocker: GateJob = .{ .node = .{ .vtable = &GateJob.vtable }, .gate = &gate, .released = &released };
+    var normal: GateJob = .{ .node = .{ .vtable = &GateJob.vtable }, .gate = &gate, .released = &released };
+    var prio: GateJob = .{ .node = .{ .vtable = &GateJob.vtable }, .gate = &gate, .released = &released };
+
+    // Any failure below must open the gate before `pool.destroy()` joins the runners: a gated
+    // runner still inside `runBody` would otherwise deadlock the join (its `pf_stop` broadcast
+    // cannot wake a body that only polls `gate`). The bounded waits turn a real stall into a
+    // named failure instead of a hung runner, and this cleanup lets that failure actually exit.
+    defer {
+        gate.store(true, .release);
+        GateJob.release(&blocker.node);
+        GateJob.release(&normal.node);
+        GateJob.release(&prio.node);
+        pool.destroy();
+    }
+
+    // Runner 1 blocks inside a normal job; a second submit (every runner busy) spawns runner 2.
+    try testing.expect(pool.submitPrefetch(&blocker.node));
+    try blocker.waitRan();
+
+    try testing.expect(pool.submitPrefetch(&normal.node));
+    // The queued normal job starts on the second runner despite the gate: no FIFO serialization.
+    try normal.waitRan();
+    try testing.expect(core.n_pf_workers >= 2);
+
+    // Priority job queued while both runners are blocked starts on a third runner.
+    ReadPool.markPriority(&prio.node);
+    try testing.expect(pool.submitPrefetch(&prio.node));
+    try prio.waitRan();
+
+    gate.store(true, .release);
+    try blocker.waitEnded();
+    try normal.waitEnded();
+    try prio.waitEnded();
+    try testing.expectEqual(@as(u32, 1), blocker.ran.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), normal.ran.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), prio.ran.load(.acquire));
+    try testing.expectEqual(@as(usize, 3), released.load(.acquire));
+    try testing.expect(core.pf_started_for_test.load(.monotonic) >= 2);
+}
+
+test "engram_store wide mapped prefill scales beyond four readers within CPU and pool limits" {
+    const old = par_threads_override;
+    defer par_threads_override = old;
+    par_threads_override = 16;
+    const cpu = std.Thread.getCpuCount() catch 1;
+    try std.testing.expectEqual(@as(usize, 1), mapChunkCount(MAP_PAR_MIN - 1));
+    try std.testing.expectEqual(@min(cpu, 4), mapChunkCount(MAP_PAR_MIN));
+    try std.testing.expectEqual(@min(cpu, 16), mapChunkCount(65536));
+    par_threads_override = 3;
+    try std.testing.expectEqual(@min(cpu, 3), mapChunkCount(65536));
+}
+
+test "engram_store wide mixed lookup preserves serial ages, repeated hits and ordered misses" {
+    const n = 2 * HOST_PART_ROWS + 3;
+    const a = std.testing.allocator;
+    const ids = try a.alloc(u32, n);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = ([_]u32{ 0, 1, 2, 0, RowCache.EMPTY, 3, 1 })[i % 7];
+    const scratch = try a.alloc(u32, 2 * n);
+    defer a.free(scratch);
+    const bytes = try a.alloc(u8, 4 * n);
+    defer a.free(bytes);
+    for (0..3) |mode| {
+        const sl: u32 = @intFromBool(mode == 1);
+        const dim: u32 = @intFromBool(mode != 0);
+        const ram: ?[]const u8 = if (mode == 2) &.{ 9, 8 } else null;
+        var cache = try RowCache.init(a, 8, 1, sl);
+        defer cache.deinit();
+        for (0..3) |i| cache.insertPairLocked(@intCast(i), &.{@intCast(i + 1)}, &.{@intCast(i + 4)});
+        cache.tick = RowCache.AGE_TICK_MASK - 5;
+        const initial = cache.ages[0..8].*;
+        @memset(bytes, 0xaa);
+        const k = cache.lookupWithScalesLocked(false, ids, bytes[0..n], bytes[n .. 2 * n], scratch[0..n], ram, dim);
+        const ages = cache.ages[0..8].*;
+        const tick = cache.tick;
+        cache.ages[0..8].* = initial;
+        cache.tick = RowCache.AGE_TICK_MASK - 5;
+        cache.hits = 0;
+        cache.misses = 0;
+        try std.testing.expectEqual(k, cache.lookupWithScales(ids, bytes[2 * n .. 3 * n], bytes[3 * n ..], scratch[n..], ram, dim));
+        try std.testing.expectEqualSlices(u32, scratch[0..k], scratch[n..][0..k]);
+        try std.testing.expectEqualSlices(u8, bytes[0 .. 2 * n], bytes[2 * n ..]);
+        try std.testing.expectEqualSlices(u32, &ages, cache.ages);
+        try std.testing.expectEqual(tick, cache.tick);
+        try std.testing.expectEqual(n - k, cache.hits);
+        try std.testing.expectEqual(k, cache.misses);
     }
 }

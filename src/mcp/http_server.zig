@@ -789,6 +789,10 @@ pub const HttpMcpServer = struct {
         const target = extractBoardTarget(req.obj) orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'worker_id' (or 'target')");
         };
+        if (self.isExternalTarget(target)) {
+            const ej = self.ensureExtRegistry().queueCommand(target, .compact, null) catch |err| return extErrorResponse(allocator, err);
+            return self.forwardSelfOwnedJson(allocator, ej);
+        }
         const raw = self.ctx.pool.compactWorker(target) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
             error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker has exited"),
@@ -838,7 +842,7 @@ pub const HttpMcpServer = struct {
             }
         }
 
-        if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
+        if (self.isExternalTarget(target)) {
             const kind: external_workers.CommandKind = if (do_resume) .resume_cmd else .pause;
             const ej = self.ensureExtRegistry().queueCommand(target, kind, null) catch |err| return extErrorResponse(allocator, err);
             return self.forwardSelfOwnedJson(allocator, ej);
@@ -868,7 +872,7 @@ pub const HttpMcpServer = struct {
         const target = extractBoardTarget(req.obj) orelse {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing non-empty string field 'worker_id' (or 'target')");
         };
-        if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
+        if (self.isExternalTarget(target)) {
             const ej = self.ensureExtRegistry().queueCommand(target, .resume_cmd, null) catch |err| return extErrorResponse(allocator, err);
             return self.forwardSelfOwnedJson(allocator, ej);
         }
@@ -950,7 +954,7 @@ pub const HttpMcpServer = struct {
             };
             return .{ .status_code = 200, .status_line = "200 OK", .body = merged, .owned = true };
         }
-        if (external_workers.isExternalId(target) or (self.ext_workers_inited and self.ext_workers.hasWorker(target))) {
+        if (self.isExternalTarget(target)) {
             const ej = self.ensureExtRegistry().deleteWorker(target) catch |err| return extErrorResponse(allocator, err);
             return self.forwardSelfOwnedJson(allocator, ej);
         }
@@ -990,7 +994,7 @@ pub const HttpMcpServer = struct {
             }
         }
 
-        if (external_workers.isExternalId(wid_v.string) or (self.ext_workers_inited and self.ext_workers.hasWorker(wid_v.string))) {
+        if (self.isExternalTarget(wid_v.string)) {
             const ej = self.ensureExtRegistry().queueCommand(wid_v.string, .abort, null) catch |err| return extErrorResponse(allocator, err);
             return self.forwardSelfOwnedJson(allocator, ej);
         }
@@ -1070,7 +1074,7 @@ pub const HttpMcpServer = struct {
             }
         }
 
-        if (external_workers.isExternalId(worker_v.string) or (self.ext_workers_inited and self.ext_workers.hasWorker(worker_v.string))) {
+        if (self.isExternalTarget(worker_v.string)) {
             const ej = self.ensureExtRegistry().updateTurnBudget(worker_v.string, delta, max_turns, resume_if_idle) catch |err| return extErrorResponse(allocator, err);
             return self.forwardSelfOwnedJson(allocator, ej);
         }
@@ -1102,6 +1106,25 @@ pub const HttpMcpServer = struct {
         return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
     }
 
+    /// Routes `target` to the external registry only when it owns the target:
+    /// exact external `id` -> exact native `id` -> live native `name` ->
+    /// live external `name` -> exited native `name` -> exited external `name`.
+    /// A bare `ext-` prefix never hijacks routing by itself.
+    fn isExternalTarget(self: *HttpMcpServer, target: []const u8) bool {
+        if (!self.ext_workers_inited) return false;
+        if (self.ext_workers.hasWorkerId(target)) return true;
+        if (self.ctx.pool.findWorker(target)) |nw| {
+            const is_id_match = std.mem.eql(u8, nw.id, target);
+            nw.tel.mu.lockUncancelable(self.io);
+            const nw_live = nw.tel.state != .exited;
+            nw.tel.mu.unlock(self.io);
+            nw.release();
+            if (is_id_match or nw_live) return false;
+            return self.ext_workers.hasLiveWorkerName(target);
+        }
+        return self.ext_workers.hasWorker(target);
+    }
+
     fn ensureExtRegistry(self: *HttpMcpServer) *external_workers.ExternalWorkerRegistry {
         if (!self.ext_workers_inited) {
             self.ext_workers = external_workers.ExternalWorkerRegistry.init(self.allocator, self.io);
@@ -1119,7 +1142,8 @@ pub const HttpMcpServer = struct {
         return switch (err) {
             error.InvalidWorkerName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker name (need 1..32 lowercase [a-z0-9_-], not reserved)"),
             error.InvalidWorkerId => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker id (need ext-<suffix>)"),
-            error.InvalidWorkerState => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be one of: running, idle, paused, exited, error"),
+            error.InvalidWorkerState => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be one of: running, idle, waiting, paused, exited, error"),
+            error.InvalidTtl => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'ttl_ms' must be a non-negative integer (0 disables expiry)"),
             error.InvalidAccessMode => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'access_mode' must be 'read_only' or 'full_access'"),
             error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live external worker with that name already exists"),
             error.DuplicateWorkerId => boardError(allocator, 409, "409 Conflict", "conflict_error", "a worker with that id already exists"),
@@ -1201,6 +1225,10 @@ pub const HttpMcpServer = struct {
         const cwd_rel_opt = getOptBoardString(req.obj, "cwd_rel") catch {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'cwd_rel' must be a string");
         };
+        // Some external harnesses send `subdir` instead of `cwd_rel`.
+        const subdir_opt = getOptBoardString(req.obj, "subdir") catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'subdir' must be a string");
+        };
         const state_opt = getOptBoardString(req.obj, "state") catch {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be a string");
         };
@@ -1223,6 +1251,7 @@ pub const HttpMcpServer = struct {
             .access_mode = access_opt orelse "full_access",
             .cwd = cwd_opt orelse "",
             .cwd_rel = cwd_rel_opt orelse "",
+            .subdir = subdir_opt orelse "",
             .max_context_tokens = max_ctx_opt orelse worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
             .compact_threshold_pct = blk: {
                 const v = compact_pct_opt orelse worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
@@ -1283,6 +1312,7 @@ pub const HttpMcpServer = struct {
         if (extOptU64(obj, "compactions")) |v| input.compactions = @intCast(@min(v, std.math.maxInt(u32)));
         if (extOptU64(obj, "active_sec")) |v| input.active_sec = v;
         if (extOptI64(obj, "exit_code")) |v| input.exit_code = @intCast(std.math.clamp(v, std.math.minInt(i32), std.math.maxInt(i32)));
+        if (extOptI64(obj, "ttl_ms")) |v| input.ttl_ms = v;
         if (obj.get("compacting")) |v| if (v == .bool) {
             input.compacting = v.bool;
         };
@@ -1390,7 +1420,7 @@ pub const HttpMcpServer = struct {
             error.InvalidCategory => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid category (expected all, lifecycle, thinking, assistant, tool, board, or usage)"),
             else => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid query parameter"),
         };
-        if (external_workers.isExternalId(wid) or (self.ext_workers_inited and self.ext_workers.hasWorker(wid))) {
+        if (self.isExternalTarget(wid)) {
             const cat = worker_log.parseCategoryFilter(q.category()) catch null;
             const ej = self.ensureExtRegistry().logJson(allocator, wid, cat, q.since, q.limit) catch |err| return extErrorResponse(allocator, err);
             return .{ .status_code = 200, .status_line = "200 OK", .body = ej, .owned = true };

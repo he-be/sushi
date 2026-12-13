@@ -490,6 +490,42 @@ test "two fills of a dry recording give one trace where a classified readback st
     }
 }
 
+test "concatenate coalescing: dry and real recordings match identically on GPU scratch and fromHost bases" {
+    const t = std.testing;
+    const ops = @import("ops.zig");
+    try mlx.requireGpu();
+    const vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var recs: [2]TestRecording = undefined;
+    for (&recs, [_]?core.Fill{ null, .zeros }) |*r, dry_fill| {
+        try r.begin(dry_fill);
+        defer core.endRecording() catch {};
+
+        // 1. Host-filled base (`for_host = true`): must NOT coalesce in either `.real` or `.dry`.
+        const h = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 4, 2 });
+        defer core.release(h);
+        const h0 = try ops.slice(h, &.{ 0, 0, 0 }, &.{ 1, 2, 2 }, &.{ 1, 1, 1 });
+        defer core.release(h0);
+        const h1 = try ops.slice(h, &.{ 0, 2, 0 }, &.{ 1, 4, 2 }, &.{ 1, 1, 1 });
+        defer core.release(h1);
+        const hj = try ops.concatenate(&.{ h0, h1 }, 1);
+        defer core.release(hj);
+        try t.expect(hj.store != h.store);
+
+        // 2. GPU-scratch base (`ops.binary`): MUST coalesce zero-copy in BOTH `.real` and `.dry`.
+        const g = try ops.binary(.add, h, h);
+        defer core.release(g);
+        const g0 = try ops.slice(g, &.{ 0, 0, 0 }, &.{ 1, 2, 2 }, &.{ 1, 1, 1 });
+        defer core.release(g0);
+        const g1 = try ops.slice(g, &.{ 0, 2, 0 }, &.{ 1, 4, 2 }, &.{ 1, 1, 1 });
+        defer core.release(g1);
+        const gj = try ops.concatenate(&.{ g0, g1 }, 1);
+        defer core.release(gj);
+        try t.expectEqual(g.store, gj.store);
+    }
+    defer for (&recs) |*r| r.deinit();
+    try t.expectEqual(@as(?plan.trace_mod.Difference, null), plan.trace_mod.firstDifference(recs[0].recorder.view(), recs[1].recorder.view()));
+}
+
 test "a store a dry recording made, or wrote over, is refused by name where the host reads it after" {
     const t = std.testing;
     try mlx.requireGpu();
@@ -717,6 +753,12 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     core.release(owner);
     try t.expectError(error.PlanEscape, ops.settle(owed));
     core.release(owed);
+    // A write owed INTO an escaped destination store is likewise refused by settle instead of panicking in bindOut.
+    const fresh_src = try core.fromHost(std.mem.sliceAsBytes(&zeros), .float32, &.{8});
+    const owed_dst = try ops.sliceUpdate(kept.?, fresh_src, &.{0}, &.{8});
+    core.release(fresh_src);
+    try t.expectError(error.PlanEscape, ops.settle(owed_dst));
+    core.release(owed_dst);
     // The arena does not go while the escaped store is alive.
     try t.expectError(error.TensorUnsupported, core.arenaRelease());
     core.release(kept.?);
@@ -3948,6 +3990,41 @@ test "SideCache.put refuses arena-active modes so D97 arena stores never escape 
     const kept = try cache.put(0, 7, mlx.mlx_array_new_int(7));
     try t.expect(kept.ctx != null);
     try t.expectEqual(kept.ctx, cache.get(0, 7).?.ctx);
+}
+
+test "exl3 linear.gemmInputs refuses arena-active cache miss without GemmScope and allows GemmScope inside wide arena" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const exl3 = @import("sushi_exl3");
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer {
+        exl3.linear.dropGemmInputs(1);
+        mlx.engine.enabled = was;
+    }
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    exl3.linear.dropGemmInputs(1);
+    {
+        try core.beginWide();
+        errdefer core.abortWide();
+        try t.expect(core.arenaActive());
+        try t.expectError(error.CacheFillDry, exl3.linear.gemmInputs(2, 919, 32));
+        // With an open GemmScope, arena-backed inputs are freed on scope.end() before endWide() so zero stores escape.
+        {
+            const gs = try exl3.linear.GemmScope.begin();
+            defer gs.end();
+            const made = try exl3.linear.gemmInputs(2, 919, 32);
+            try t.expect(mlx.engine.isOurs(made.slots));
+        }
+        try core.endWide();
+    }
 }
 
 test "core: wrapMappedAliasedFillable borrows bound arena tail MTLBuffer without duplicate Metal allocation or UAF" {

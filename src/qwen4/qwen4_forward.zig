@@ -11,6 +11,7 @@ const trunk_ops = @import("../trunk_ops.zig");
 const linear_mod = @import("../linear.zig");
 const forward_diag = @import("../forward_diag.zig");
 const arch_state_mod = @import("../arch/handle.zig");
+const model_handle = @import("../model_handle.zig");
 const mtp_mod = @import("../mtp.zig");
 const verify_moe = @import("../verify_moe.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -182,6 +183,23 @@ const RowLoopState = struct {
     }
 };
 
+/// Swaps the folded slice into `lw` for this visit (adapted passes/coda) and returns a
+/// restore closure state: `true` when the slice must be restored to stock at visit end.
+/// Leaves `lw` untouched when no folded trunk is active. Zero GPU work (field copies only).
+fn bindFoldedVisit(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, lw: *trunk_mod.MoeLayerWeights, vi: VisitInfo) bool {
+    const lp = lp_opt orelse return false;
+    if (!lp.folded_active) return false;
+    const folded_here = if (vi.pass >= 1) lp.coreFoldedAt(vi.pass, vi.layer_idx) else if (vi.layer_idx >= lp.meta.core_end) lp.codaFoldedAt(vi.layer_idx) else false;
+    if (!folded_here) return false;
+    lp.applyFoldedVisit(lw, vi.layer_idx, vi.pass, true);
+    return true;
+}
+
+fn restoreFoldedVisit(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, lw: *trunk_mod.MoeLayerWeights, vi: VisitInfo) void {
+    const lp = lp_opt orelse return;
+    lp.applyFoldedVisit(lw, vi.layer_idx, vi.pass, false);
+}
+
 fn activeLoopOf(self: *const Trunk) ?*const qwen4_loop_rt.LoopRuntime {
     const lp = self.arch_state.qwen4.loop orelse return null;
     return if (lp.isActive()) lp else null;
@@ -351,8 +369,8 @@ fn loopBeforeVisitBatched(
     };
 }
 
-/// Batched post-visit loop hooks (`layer_tap` / `s_prev` / `cd_ref` capture, and ONE joined
-/// `applyLoopCdInto` at final core pass exit honoring per-slot `thinking_mask` across arbitrary `row.seq`).
+/// Batched post-visit loop hooks. Mixed batches wider than the Metal mask apply LoopCD
+/// per slot so a thinking prefix cannot activate non-thinking tokens past bit 31.
 fn loopAfterVisitBatched(
     self: *Trunk,
     lp: *const qwen4_loop_rt.LoopRuntime,
@@ -392,8 +410,7 @@ fn loopAfterVisitBatched(
             total_tokens += w;
         }
         if (any_think and lp.cd_omega != 0.0) {
-            if (total_tokens <= 32 or all_think) {
-                const eff_mask: u32 = if (all_think) 0xFFFF_FFFF else mask;
+            if (qwen4_loop.joinedCdMask(total_tokens, all_think, mask)) |eff_mask| {
                 var f_arrs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
                 var r_arrs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
                 for (live, 0..) |row, i| {
@@ -418,7 +435,7 @@ fn loopAfterVisitBatched(
 }
 
 /// Joined row projection for mixed plain (`seq == 1`) + verify (`seq == 2..9`) batches up to
-/// `joinedMaxRows(self.s)` (32 on Cooler, 16 on legacy MLX) when `qwen4_attn.verifyRowsJoined`
+/// `joinedMaxRows(self.s)` (64 on NAX Cooler, 32 on SIMD Cooler, 16 on legacy MLX) when `qwen4_attn.verifyRowsJoined`
 /// declines due to per-row widths outside `2..6`. Supports both trellis and affine8 (via
 /// `decodeRowsProjection` -> `mtp_qmv.matmul`) banks with stacked input and standalone output LoRAs.
 fn verifyRowsJoinedMixed(
@@ -544,24 +561,17 @@ fn verifyRowsJoinedMixed(
     };
     const prev_cap = self.spec_capture_ssm;
     defer self.spec_capture_ssm = prev_cap;
-    var offset: c_int = 0;
-    for (inputs, entries, generations, 0..) |input, entry, generation, i| {
-        self.spec_capture_ssm = widths[i] >= 2;
-        flat[i] = switch (kind) {
-            .attention => blk: {
-                var values = try projections.slice(self.s, offset, widths[i]);
-                defer values.deinit();
-                self.fwd_gen = generation;
-                const ctx = ctxs[i];
-                break :blk try qwen4_attn.qwen4AttnProjected(self, ctx, input, w, entry, @intCast(layer), @intCast(ctx.moe_seq_offset.*), 0, 1, widths[i], widths[i] > 1, &values, true);
-            },
-            .gdn => blk: {
-                const values = try projections.slice(self.s, offset, widths[i]);
-                self.fwd_gen = generation;
-                break :blk try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], widths[i] > 1, values, true);
-            },
-        };
-        offset += widths[i];
+    if (kind == .attention) {
+        try qwen4_attn.qwen4AttnProjectedSubBatched(self, ctxs, inputs, w, entries, generations, widths[0..inputs.len], @intCast(layer), &projections, null, flat[0..inputs.len]);
+    } else {
+        var offset: c_int = 0;
+        for (inputs, entries, generations, 0..) |input, entry, generation, i| {
+            self.spec_capture_ssm = widths[i] >= 2;
+            const values = try projections.slice(self.s, offset, widths[i]);
+            self.fwd_gen = generation;
+            flat[i] = try qwen4_gdn.gatedDeltaNetProjected(self, input, w, entry, layer, 1, widths[i], widths[i] > 1, values, true);
+            offset += widths[i];
+        }
     }
     self.spec_capture_ssm = prev_cap;
 
@@ -592,7 +602,7 @@ fn verifyRowsJoinedMixed(
         for (result[0..built]) |value| _ = mlx.mlx_array_free(value);
         self.allocator.free(result);
     }
-    offset = 0;
+    var offset: c_int = 0;
     for (inputs, 0..) |_, i| {
         if (projected) |value| {
             result[i] = mlx.mlx_array_new();
@@ -666,6 +676,7 @@ pub fn forwardQwen4VerifyRows(
     out_all: []mlx.mlx_array,
 ) !void {
     const loop_rt = activeLoopOf(self);
+    try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
     if (self.arch_state.qwen4.plans != null) {
         for (token_rows, ctxs) |tokens, ctx| {
             const seq: usize = @intCast(mlx.getShape(tokens)[1]);
@@ -756,6 +767,8 @@ pub fn forwardQwen4VerifyRows(
             }
             self.arch_state.qwen4.active_lora = vi.lora;
             defer self.arch_state.qwen4.active_lora = null;
+            const folded_bound = bindFoldedVisit(loop_rt, layer, vi);
+            defer if (folded_bound) restoreFoldedVisit(loop_rt, layer, vi);
 
             var group_projection = true;
             if (group_projection) {
@@ -775,9 +788,9 @@ pub fn forwardQwen4VerifyRows(
             var pass_ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
             var generations: [MAX_BATCH_ROWS]u64 = undefined;
             const kv_layer_idx: usize = if (vi.pass >= 1) vi.pass - 1 else layer_idx;
+            if (vi.pass == 0) if (layer.ple) |*pw| try qwen4_hc.addVerifyPleBatch(self, rows[0..initialized], pw, layer_idx);
             for (rows[0..initialized], 0..) |*row, i| {
                 self.fwd_gen = row.generation;
-                if (vi.pass == 0) if (layer.ple) |*pw| try qwen4_hc.addVerifyPle(self, row, pw, layer_idx, i);
                 if (vi.pass >= 1) {
                     const le = qwen4_qsa_state.loopExtraOf(&row.entries[layer_idx]).?;
                     attn_entries[i] = &le.extra_ssm[vi.pass - 1];
@@ -900,7 +913,7 @@ pub fn forwardQwen4VerifyRows(
                 lmhead_total += row.seq;
             }
             var lmhead_cap: c_int = qwen4_common.joinedMaxRows(self.s);
-            if (ex.plans) |p| if (@import("../tensor/core.zig").poolGate() != .open) {
+            if (ex.plans) |p| if (@import("../tensor/core.zig").poolGate() != .open or plan_api.arenaActive()) {
                 if (p.verify_joined_fixed[0]) |b| {
                     const v: usize = @max(self.config.vocab_size, 1);
                     lmhead_cap = @min(lmhead_cap, @as(c_int, @intCast(mlx.mlx_array_size(b) / v)));
@@ -1032,6 +1045,11 @@ pub fn forwardQwen4DecodeRows(
     const n = ctxs.len;
     std.debug.assert(n == next_tokens.len and n >= 1 and n <= MAX_BATCH_ROWS);
     const loop_rt = activeLoopOf(self);
+    {
+        var tok_slices: [MAX_BATCH_ROWS][]const u32 = undefined;
+        for (0..n) |i| tok_slices[i] = next_tokens[i .. i + 1];
+        qwen4_hc.warmDraftPle(self, ctxs, tok_slices[0..n]);
+    }
     if (self.arch_state.qwen4.plans != null) {
         for (ctxs) |ctx| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + 1), null);
     } else if (loop_rt != null) {
@@ -1131,11 +1149,10 @@ pub fn forwardQwen4DecodeRows(
             }
             self.arch_state.qwen4.active_lora = vi.lora;
             defer self.arch_state.qwen4.active_lora = null;
+            const folded_bound = bindFoldedVisit(loop_rt, layer, vi);
+            defer if (folded_bound) restoreFoldedVisit(loop_rt, layer, vi);
 
-            if (vi.pass == 0) if (layer.ple) |*pw| for (live, 0..) |*row, i| {
-                self.fwd_gen = row.generation;
-                try qwen4_hc.addVerifyPle(self, row, pw, layer_idx, i);
-            };
+            if (vi.pass == 0) if (layer.ple) |*pw| try qwen4_hc.addVerifyPleBatch(self, live, pw, layer_idx);
 
             var attn_reads: [MAX_BATCH_ROWS]qwen4_hc.HcRead = undefined;
             try qwen4_hc.hcReadRows(self, live, &layer.hc_attn.?, &attn_reads);
@@ -1321,11 +1338,15 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
     const kv_matches = if (self.arch_state.qwen4.plans) |p| std.meta.eql(ctx.cache.config, p.kv) else true;
+    const active_mrope_chunk = tok_seq > 1 and if (ctx.arch_ctx.qwen4.mrope()) |mc|
+        offset + @as(usize, @intCast(tok_seq)) <= mc.total
+    else
+        false;
     const is_wide = !plan_api.dispatch.narrowForwardFits(.{
         .rows = @intCast(@max(tok_seq, 0)),
         .max_narrow = @intCast(narrow_max),
         .kv_matches = kv_matches,
-        .has_vision = ctx.vision_embeddings != null,
+        .has_vision = ctx.vision_embeddings != null or active_mrope_chunk,
     });
     var ex = try qwen4_plan.beginExec(self, is_wide);
     errdefer {
@@ -1425,6 +1446,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             }
             self.arch_state.qwen4.active_lora = vi.lora;
             defer self.arch_state.qwen4.active_lora = null;
+            const folded_bound = bindFoldedVisit(loop_rt, lw, vi);
+            defer if (folded_bound) restoreFoldedVisit(loop_rt, lw, vi);
 
             const entry: *SSMCacheEntry = if (vi.pass >= 1)
                 &qwen4_qsa_state.loopExtraOf(&entries[layer_idx]).?.extra_ssm[vi.pass - 1]
@@ -1709,8 +1732,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     try qwen4_plan.keepInFixedOne(&p.wide_final_fixed, &final, 1, self.s);
                     if (ctx.capture_hidden) |t| try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, t, 1, self.s);
                     if (ctx.capture_hidden_all) |t| {
-                        if (seq_len > verify_max and p.wide_hidden_all_fixed != null) {
-                            try qwen4_plan.keepInFixedOne(&p.wide_hidden_all_fixed, t, 1, self.s);
+                        if (seq_len > verify_max and p.wide_hidden_all_fixed[0] != null) {
+                            try qwen4_plan.keepInFixed(&p.wide_hidden_all_fixed, &p.wide_hidden_all_turn, t, 1, self.s);
                         } else {
                             try qwen4_plan.keepInFixedSlice(&p.hidden_all_fixed, &p.hidden_all_turn, t, 1, self.s);
                         }
@@ -1742,8 +1765,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             }
             if (ctx.capture_hidden) |t| try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, t, 1, self.s);
             if (ctx.capture_hidden_all) |t| {
-                if (seq_len > verify_max and p.wide_hidden_all_fixed != null) {
-                    try qwen4_plan.keepInFixedOne(&p.wide_hidden_all_fixed, t, 1, self.s);
+                if (seq_len > verify_max and p.wide_hidden_all_fixed[0] != null) {
+                    try qwen4_plan.keepInFixed(&p.wide_hidden_all_fixed, &p.wide_hidden_all_turn, t, 1, self.s);
                 } else {
                     try qwen4_plan.keepInFixedSlice(&p.hidden_all_fixed, &p.hidden_all_turn, t, 1, self.s);
                 }
@@ -1756,6 +1779,289 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     };
     errdefer _ = mlx.mlx_array_free(out);
     try qwen4_plan.endExec(&ex);
+    return out;
+}
+
+/// Packed prefill: several prompts' token rows forward as ONE `[1, total, hc*hidden]` stream through the tokenwise
+/// trunk (embeddings, hyper-connections, MoE/dense MLPs, final mixer, lm_head), while the stateful pieces — PLE,
+/// GDN recurrent state, full-attention KV/RoPE/QSA — run per row over that row's slice with the row's own ctx, cache
+/// and entries. Each row's prompt is therefore bit-identical to its solo prefill: no row's tokens ever enter another
+/// row's attention, recurrent scan, or PLE window, and the shared trunk ops are tokenwise. Serves both `qwen4_moe`
+/// (H=2048/R=256/gqa=8) and `qwen4_exp` (H=2560/R=320/gqa=12) — one code path over `cfg`, never per-arch geometry.
+///
+/// Rows must be text-only cold or prefix-restored prefills: a vision splice, M-RoPE positions, LoopCD visits, a streamed-expert engine,
+/// or a spec-capture verify would each need per-row state the joined stream does not carry, and the caller refuses
+/// groups with any of them (`qwen4_sched.packedPrefillEligible`). Each row's `ctx.moe_seq_offset` advances by its own
+/// span, its `cache.step` by its own writes, and its captured hiddens land in `row`'s spans (`PrefilledRow.take`).
+pub fn forwardQwen4PrefillRows(
+    self: *Trunk,
+    token_rows: []const mlx.mlx_array,
+    ctxs: []const *ForwardCtx,
+    rows: []const *model_handle.PrefilledRow,
+) !void {
+    const n = token_rows.len;
+    std.debug.assert(n >= 1 and n <= MAX_BATCH_ROWS and ctxs.len == n and rows.len == n);
+    const ml = self.moe_layers orelse return error.PackedPrefillUnsupported;
+    const cfg = &self.config;
+    if (activeLoopOf(self) != null) return error.PackedPrefillUnsupported;
+    const hc: c_int = @intCast(cfg.hc_count);
+    var seqs: [MAX_BATCH_ROWS]c_int = undefined;
+    var starts: [MAX_BATCH_ROWS]c_int = undefined;
+    var gens: [MAX_BATCH_ROWS]u64 = undefined;
+    var offsets: [MAX_BATCH_ROWS]usize = undefined;
+    var total: c_int = 0;
+    var kv_end: u64 = 0;
+    for (token_rows, ctxs, 0..) |tokens, ctx, i| {
+        const sh = mlx.getShape(tokens);
+        seqs[i] = sh[1];
+        starts[i] = total;
+        total += seqs[i];
+        offsets[i] = ctx.moe_seq_offset.*;
+        kv_end = @max(kv_end, offsets[i] + @as(u64, @intCast(seqs[i])));
+        self.fwd_gen +%= 1;
+        gens[i] = self.fwd_gen;
+    }
+    // Check before advancing any row, including callers outside PackedGroup.arrive.
+    const verify_max: c_int = @intCast(mtp_mod.MAX_DEPTH + 1);
+    const all_fit_small = std.mem.max(c_int, seqs[0..n]) <= verify_max;
+    if (self.arch_state.qwen4.plans) |p| {
+        if (p.has_mtp and !all_fit_small and
+            (p.wide_hidden_all_fixed[0] == null or p.wide_hidden_all_fixed[1] == null)) return error.PackedPrefillUnsupported;
+    }
+    for (ctxs) |ctx| try qwen4_ssm_group.ssmGroupRelease(self, ctx);
+    try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
+    if (self.arch_state.qwen4.plans != null) {
+        for (ctxs, 0..) |ctx, i| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + @as(usize, @intCast(seqs[i]))), null);
+    }
+    var ex = try qwen4_plan.beginExec(self, true);
+    errdefer qwen4_plan.abortExec(&ex);
+    const out = blk_exec: {
+        var h = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h);
+        {
+            const ids = try concatAxis1(self.s, token_rows);
+            defer _ = mlx.mlx_array_free(ids);
+            const emb = try self.embedding(ids);
+            defer _ = mlx.mlx_array_free(emb);
+            try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
+        }
+        if (self.arch_state.qwen4.stream_f32 or diagEnvOnCached(&qwen4_common.qwen4_stream_f32_env, "QWEN4_STREAM_F32")) {
+            var h32 = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = h32;
+        }
+        const eval_cadence = Trunk.prefillEvalCadence(
+            Trunk.PREFILL_EVAL_CADENCE_DEFAULT,
+            cfg.head_dim,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            @intCast(total),
+            kv_end,
+            ctxs[0].cache.config.scheme != .off,
+        );
+        var pending: ?HcPending = null;
+        defer if (pending) |*pd| pd.deinit();
+        var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        var made: usize = 0;
+        defer for (parts[0..made]) |p| {
+            _ = mlx.mlx_array_free(p);
+        };
+        const si = qwen4Standin();
+        const n_layers = layerCap(cfg.num_hidden_layers);
+        for (0..n_layers) |layer_idx| {
+            const lw = &ml[layer_idx];
+            if (lw.ple) |*pw| {
+                try qwen4_hc.hcFlush(self, &h, 1, total, &pending);
+                for (0..n) |i| {
+                    self.fwd_gen = gens[i];
+                    const hs = try rowSlice(self.s, h, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(hs);
+                    parts[i] = try qwen4_hc.pleForward(self, ctxs[i], hs, token_rows[i], pw, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i]);
+                    made += 1;
+                }
+                const add = try concatAxis1(self.s, parts[0..n]);
+                defer _ = mlx.mlx_array_free(add);
+                for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                made = 0;
+                var with_ple = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_add(&with_ple, h, add, self.s));
+                _ = mlx.mlx_array_free(h);
+                h = with_ple;
+            }
+            var pre = if (si.hc) try qwen4_hc.hcReadStandin(self, h, 1, total) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, 1, total, &pending);
+            defer pre.deinit();
+            for (0..n) |i| {
+                self.fwd_gen = gens[i];
+                const x = try rowSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                defer _ = mlx.mlx_array_free(x);
+                const entry = &ctxs[i].ssm_entries.?[layer_idx];
+                const row_is_prefill = seqs[i] > 1;
+                parts[i] = switch (lw.attn) {
+                    .linear => |*la| if (si.gdn) try standinRef(x) else try gatedDeltaNet(self, x, la, entry, layer_idx, 1, seqs[i], row_is_prefill),
+                    .full => |*fa| if (si.attn) try standinRef(x) else try qwen4AttnWith(self, ctxs[i], x, fa, entry, @intCast(layer_idx), @intCast(offsets[i]), 0, 1, seqs[i], row_is_prefill),
+                };
+                made += 1;
+            }
+            const attn_out = try concatAxis1(self.s, parts[0..n]);
+            defer _ = mlx.mlx_array_free(attn_out);
+            for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+            made = 0;
+            if (si.hc) h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, 1, total) else try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
+            var pre2 = if (si.hc) try qwen4_hc.hcReadStandin(self, h, 1, total) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, 1, total, &pending);
+            defer pre2.deinit();
+            const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
+                .moe => |*mw| try qwen4_moe.moeMlpWithLora(self, pre2.mixed, mw, null, null),
+                .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+            };
+            defer _ = mlx.mlx_array_free(mlp_out);
+            const next_inj = if (!si.hc and layer_idx + 1 < n_layers) (if (ml[layer_idx + 1].hc_attn) |ha| ha.inject_flat else mlx.mlx_array{ .ctx = null }) else mlx.mlx_array{ .ctx = null };
+            if (si.hc) h = try qwen4_hc.hcWrite(self, h, mlp_out, pre2.inj, 1, total) else try qwen4_hc.hcWriteOrDefer(self, &h, mlp_out, pre2.inj, 1, total, next_inj, &pending);
+            if (Trunk.prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
+                try qwen4_hc.hcFlush(self, &h, 1, total, &pending);
+                for (ctxs) |c| try qwen4_hc.plePreEval(self, c);
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                _ = mlx.mlx_vector_array_append_value(vec, h);
+                for (ctxs) |c| if (c.ssm_entries) |es| for (es) |*e| {
+                    if (e.initialized) trunk_mod.ssm_cache.appendEvalArrays(vec, e);
+                };
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+        }
+        try qwen4_hc.hcFlush(self, &h, 1, total, &pending);
+        for (ctxs) |c| try qwen4_hc.plePreEval(self, c);
+        for (ctxs, 0..) |ctx, i| ctx.moe_seq_offset.* += @intCast(seqs[i]);
+        var all_skip_lm_head = true;
+        for (ctxs) |c| if (!c.skip_lm_head) {
+            all_skip_lm_head = false;
+            break;
+        };
+        var logits: mlx.mlx_array = .{ .ctx = null };
+        defer if (logits.ctx != null) {
+            _ = mlx.mlx_array_free(logits);
+        };
+        var vocab: c_int = 0;
+        if (!all_skip_lm_head) {
+            var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
+            for (0..n) |i| last_idx[i] = starts[i] + seqs[i] - 1;
+            const idx = blk_idx: {
+                const h_idx = mlx.engine.enter(self.s);
+                defer h_idx.end();
+                break :blk_idx try mlx.newData(@ptrCast(&last_idx), &.{@intCast(n)}, .int32);
+            };
+            defer _ = mlx.mlx_array_free(idx);
+            var lasts = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(lasts);
+            try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
+            var no_pending: ?HcPending = null;
+            const mix = if (si.hc) try qwen4_hc.hcReadStandin(self, lasts, 1, @intCast(n)) else try qwen4_hc.hcReadPending(self, &lasts, &self.arch_state.qwen4.mixer.?, 1, @intCast(n), &no_pending);
+            if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+            defer _ = mlx.mlx_array_free(mix.mixed);
+            logits = try self.lmHeadProject(mix.mixed, false);
+            vocab = mlx.getShape(logits)[2];
+        }
+
+        // Move every output span (`all`, `last`, `logits`) into Cooler's pre-allocated fixed
+        // rings before `endExec(&ex)` so zero wide-arena stores escape (no `PlanEscape`).
+        if (ex.plans) |p| {
+            var h_wide: mlx.mlx_array = .{ .ctx = null };
+            defer if (h_wide.ctx != null) {
+                _ = mlx.mlx_array_free(h_wide);
+            };
+            // Prefer one shared chunk owner even for short rows when both fixed wide slots exist and fit `h`.
+            // Only the tail then needs per-slot hidden_all blocks (or slot 1 when `!all_fit_small`).
+            const wide_pair_ready = p.wide_hidden_all_fixed[0] != null and p.wide_hidden_all_fixed[1] != null;
+            const fits_wide = wide_pair_ready and mlx.mlx_array_size(h) <= mlx.mlx_array_size(p.wide_hidden_all_fixed[0].?);
+            if (p.has_mtp and wide_pair_ready and (!all_fit_small or (all_skip_lm_head and fits_wide))) {
+                h_wide = h;
+                h = .{ .ctx = null };
+                try qwen4_plan.keepInFixed(&p.wide_hidden_all_fixed, &p.wide_hidden_all_turn, &h_wide, 1, self.s);
+            }
+            const h_src = if (h_wide.ctx != null) h_wide else h;
+            for (rows, 0..) |row, i| {
+                const span = &row.spans[row.n_spans];
+                row.n_spans += 1;
+                span.len = @intCast(seqs[i]);
+                if (p.has_mtp) {
+                    if (h_wide.ctx != null) {
+                        span.all = try rowSlice(self.s, h_wide, starts[i], seqs[i]);
+                    } else if (all_fit_small) {
+                        span.all = blk_all: {
+                            var all = try rowSlice(self.s, h_src, starts[i], seqs[i]);
+                            errdefer _ = mlx.mlx_array_free(all);
+                            try qwen4_plan.keepInFixedSlice(&p.hidden_all_fixed, &p.hidden_all_turn, &all, 1, self.s);
+                            break :blk_all all;
+                        };
+                    }
+                }
+                if (p.has_mtp and all_skip_lm_head) {
+                    // forwardChunk discards last_unused immediately. Borrow from the fixed span
+                    // so only drafting tails occupy hidden_fixed alongside live decode slots.
+                    span.last = try rowSlice(self.s, span.all, seqs[i] - 1, 1);
+                } else if (!all_skip_lm_head) {
+                    span.last = blk_last: {
+                        var last = try rowSlice(self.s, h_src, starts[i] + seqs[i] - 1, 1);
+                        errdefer _ = mlx.mlx_array_free(last);
+                        try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &last, 1, self.s);
+                        break :blk_last last;
+                    };
+                }
+                if (!all_skip_lm_head) {
+                    const r: c_int = @intCast(i);
+                    span.logits = blk_lg: {
+                        var sl = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(sl);
+                        try mlx.check(mlx.mlx_slice(&sl, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                        if (mlx.mlx_array_dtype(sl) != .bfloat16) {
+                            try qwen4_plan.keepGlue(self, &sl);
+                        } else {
+                            try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &sl, 1, self.s);
+                        }
+                        break :blk_lg sl;
+                    };
+                }
+            }
+        } else {
+            for (rows, 0..) |row, i| {
+                const span = &row.spans[row.n_spans];
+                row.n_spans += 1;
+                span.len = @intCast(seqs[i]);
+                {
+                    const all = try rowSlice(self.s, h, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(all);
+                    span.all = try materializedOwnedCopy(self.s, all);
+                }
+                {
+                    const last = try rowSlice(self.s, h, starts[i] + seqs[i] - 1, 1);
+                    defer _ = mlx.mlx_array_free(last);
+                    span.last = try materializedOwnedCopy(self.s, last);
+                }
+                if (!all_skip_lm_head) {
+                    const r: c_int = @intCast(i);
+                    var sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl);
+                    try mlx.check(mlx.mlx_slice(&sl, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+                    span.logits = try materializedOwnedCopy(self.s, sl);
+                }
+            }
+        }
+        break :blk_exec {};
+    };
+    _ = out;
+    try qwen4_plan.endExec(&ex);
+    if (!qwen4_common.qwen4_packed_prefill_logged) {
+        qwen4_common.qwen4_packed_prefill_logged = true;
+        log.info("[batched-prefill] packed prefill engaged (rows={d})\n", .{n});
+    }
+}
+
+/// `x[:, start:start+len]` of a `[1, T, D]` array.
+fn rowSlice(s: mlx.mlx_stream, x: mlx.mlx_array, start: c_int, len: c_int) !mlx.mlx_array {
+    const d = mlx.getShape(x)[2];
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, x, &.{ 0, start, 0 }, 3, &.{ 1, start + len, d }, 3, &.{ 1, 1, 1 }, 3, s));
     return out;
 }
 

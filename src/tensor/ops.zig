@@ -488,6 +488,23 @@ fn flatMask(inputs: []const *Tensor, size: usize) ?u3 {
     return mask;
 }
 
+fn vec4OkDtype(d: Dtype) bool {
+    return d != .bool_ and core.itemSize(d) <= 4;
+}
+
+fn vec4Aligned(t: *const Tensor) bool {
+    const need = core.itemSize(t.dtype) * 4;
+    return (t.store.at + t.offset) % need == 0;
+}
+
+fn stridesVec4Aligned(g: *const Grid, s: *const [max_dims]i64) bool {
+    if (s[g.ndim - 1] != 1) return false;
+    for (0..g.ndim - 1) |d| {
+        if (g.shape[d] > 1 and @rem(s[d], 4) != 0) return false;
+    }
+    return true;
+}
+
 /// Inputs `expr` reads: `x` always, then `y` and `z` where it names them.
 fn exprInputs(comptime expr: []const u8) usize {
     const names = [_][]const u8{ "x", "y", "z" };
@@ -536,11 +553,25 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     const g = Grid.of(out_shape);
     const mode: spec.ElemMode = if (narrow and g.ndim == 3) .g3 else if (narrow) .i32 else .wide;
     const pipeline = try elemKernel(tag, mode, types[0..n_in], out_dtype);
+    var in_strides: [3][max_dims]i64 = undefined;
+    var use_vec4 = narrow and vec4OkDtype(out_dtype) and
+        g.shape[g.ndim - 1] >= 4 and (g.shape[g.ndim - 1] & 3) == 0 and
+        vec4Aligned(out);
+    for (inputs, 0..) |in, i| {
+        in_strides[i] = g.strides(in);
+        if (use_vec4) {
+            if (in.dtype != out_dtype) {
+                use_vec4 = false;
+            } else if (in_strides[i][g.ndim - 1] != 0) {
+                use_vec4 = vec4Aligned(in) and stridesVec4Aligned(&g, &in_strides[i]);
+            }
+        }
+    }
     const p = try core.pass();
     p.pipeline(pipeline);
     for (inputs, 0..) |in, i| {
         core.bind(p, in, 2 * i);
-        const s = g.strides(in);
+        const s = in_strides[i];
         if (narrow) {
             var s32: [max_dims]i32 = undefined;
             for (0..g.ndim) |d| s32[d] = @intCast(s[d]);
@@ -550,7 +581,9 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     core.bindOut(p, out, base);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), base + 1);
     p.constant(@as(c_int, @intCast(g.ndim)), base + 2);
-    core.dispatch(p, g.size, g.groupFor(pipeline));
+    var disp = g;
+    if (use_vec4) disp.size.x = @intCast(@divExact(g.shape[g.ndim - 1], 4));
+    core.dispatch(p, disp.size, disp.groupFor(pipeline));
     return out;
 }
 
@@ -715,7 +748,22 @@ pub fn reduce(comptime op: Reduce, t: *Tensor, axis_in: c_int, keepdims: bool) E
     p.constant(@as(c_int, @intCast(g.ndim)), 4);
     p.constant(@as(i64, @intCast(t.strides[axis])), 5);
     p.constant(t.shape[axis], 6);
-    core.dispatch(p, g.size, g.groupFor(pipeline));
+    // Threadgroup-parallel fast path (`sushi_ops_red_*`): one threadgroup of `tg_w`
+    // threads per output element, each thread striding the reduced axis. The output
+    // is tiny relative to `count` here (the reduced axis is one element of the grid),
+    // so `g.size.x * tg_w != g.shape[g.ndim - 1]` always holds and the kernel selects
+    // this path. `bool_` never reaches this kernel (`reduceKernel` refuses non-ints).
+    const count: usize = @intCast(t.shape[axis]);
+    const tg_cap = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 1024) else 256;
+    var tg_w: usize = 0;
+    if (count >= 256 and out.size() <= 65536 and tg_cap >= 256) {
+        tg_w = if (count >= 4096 and out.size() <= 64 and tg_cap >= 1024) 1024 else 256;
+    }
+    if (tg_w >= 256) {
+        core.dispatch(p, .{ .x = g.size.x * tg_w, .y = g.size.y, .z = g.size.z }, .{ .x = tg_w, .y = 1, .z = 1 });
+    } else {
+        core.dispatch(p, g.size, g.groupFor(pipeline));
+    }
     if (keepdims) return out;
     const squeezed = try squeeze(out, &.{@intCast(axis)});
     core.release(out);
@@ -742,8 +790,9 @@ pub fn sliceUpdate(base: *Tensor, update: *Tensor, start: []const c_int, stop: [
 /// Writes `t`'s pending slice update.
 pub fn settle(t: *Tensor) Error!void {
     const p = t.pending orelse return;
-    // An update from an execution's store that ended with it alive reads another execution's bytes.
+    // An update from or into an execution's store that ended with it alive reads/writes another execution's bytes.
     if (p.update.store.escaped) return core.refusing("a slice update owed from an arena store its execution left alive", error.PlanEscape);
+    if (t.store.escaped) return core.refusing("a slice update into an arena store its execution left alive", error.PlanEscape);
     // Off while the ops below read `t`; a write that fails leaves the update owed, for the next read to make.
     t.pending = null;
     errdefer t.pending = p;
@@ -775,7 +824,13 @@ fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     p.bytes(std.mem.sliceAsBytes(s_out[0..g.ndim]), 3);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), 4);
     p.constant(@as(c_int, @intCast(g.ndim)), 5);
-    core.dispatch(p, g.size, g.groupFor(pipeline));
+    const use_vec4 = src.dtype == dst.dtype and vec4OkDtype(dst.dtype) and
+        g.shape[g.ndim - 1] >= 4 and (g.shape[g.ndim - 1] & 3) == 0 and
+        vec4Aligned(dst) and stridesVec4Aligned(&g, &s_out) and
+        (s_in[g.ndim - 1] == 0 or (vec4Aligned(src) and stridesVec4Aligned(&g, &s_in)));
+    var disp = g;
+    if (use_vec4) disp.size.x = @intCast(@divExact(g.shape[g.ndim - 1], 4));
+    core.dispatch(p, disp.size, disp.groupFor(pipeline));
 }
 
 pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
@@ -794,6 +849,70 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
         }
         shape[axis] = std.math.add(c_int, shape[axis], part.shape[axis]) catch return error.TensorShape;
         dtype = promoteTypes(dtype, part.dtype);
+    }
+    // Zero-copy coalescing: when 2+ row-contiguous parts are adjacent slices of the same transient
+    // GPU scratch store with unit outer dims (`shape[0..axis] == 1`), return a direct view over
+    // `[parts[0].offset .. end]` with zero GPU dispatch and zero scratch allocation.
+    var has_zero = false;
+    for (shape[0..first.ndim]) |d| if (d == 0) {
+        has_zero = true;
+        break;
+    };
+    var total_elems: usize = if (has_zero) 0 else 1;
+    if (!has_zero) {
+        for (shape[0..first.ndim]) |d| {
+            total_elems = std.math.mul(usize, total_elems, @intCast(d)) catch return error.TensorShape;
+        }
+    }
+    if (parts.len >= 2 and total_elems > 0) {
+        var outer_is_one = true;
+        for (shape[0..axis]) |d| if (d != 1) {
+            outer_is_one = false;
+            break;
+        };
+        if (outer_is_one) {
+            var expect_off = first.offset;
+            var adjacent = true;
+            for (parts) |part| {
+                if (part.dtype != dtype or part.pending != null or !part.rowContiguous() or
+                    part.shape[axis] <= 0 or part.store != first.store or part.offset != expect_off)
+                {
+                    adjacent = false;
+                    break;
+                }
+                expect_off = std.math.add(usize, expect_off, part.nbytes()) catch {
+                    adjacent = false;
+                    break;
+                };
+            }
+            const full_span = first.offset == 0 and expect_off == first.store.len;
+            if (adjacent and expect_off <= first.store.len and core.canCoalesceStore(first.store, full_span)) {
+                if (spec.Dtype.fromInt(@backingInt(dtype))) |sd| {
+                    // Keep concat/copyInto pipelines pre-warmed before seal so post-seal non-contiguous joins never trigger late PSOs.
+                    if (!core.sealed) {
+                        if (parts.len <= 16 and total_elems <= std.math.maxInt(u32)) {
+                            const bw = spec.ByteWidth.of(sd);
+                            inline for (concat_widths) |k| {
+                                _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
+                            }
+                        } else {
+                            _ = try copyIntoKernel(dtype, dtype);
+                        }
+                    }
+                    const v = try core.share(first);
+                    @memcpy(v.shape[0..first.ndim], shape[0..first.ndim]);
+                    var stride: usize = 1;
+                    var d: usize = first.ndim;
+                    while (d > 0) {
+                        d -= 1;
+                        v.strides[d] = stride;
+                        stride *= @intCast(shape[d]);
+                    }
+                    v.refreshRowContiguous();
+                    return v;
+                }
+            }
+        }
     }
     const out = try core.fresh(dtype, shape[0..first.ndim]);
     errdefer core.release(out);

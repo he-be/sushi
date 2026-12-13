@@ -563,17 +563,21 @@ pub fn shortlistProposalRows(
     draws: []const SamplingParams,
     s: mlx.mlx_stream,
 ) !struct {
-    ids: [32]mlx.mlx_array,
-    qs: [32]mlx.mlx_array,
+    ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array,
+    qs: [trunk.MAX_BATCH_ROWS]mlx.mlx_array,
 } {
     const K = rows.len;
-    std.debug.assert(K > 0 and K <= 32);
+    if (K == 0 or K > trunk.MAX_BATCH_ROWS or draws.len != K) return error.BatchTooWide;
     const n = mlx.getShape(shortlists[rows[0]].exact)[mlx.getShape(shortlists[rows[0]].exact).len - 1];
 
     // [K, 32] f32, for the same reason as the single-row proposal.
     var block = mlx.mlx_array_new();
+    var block_owned = true;
+    errdefer if (block_owned) {
+        _ = mlx.mlx_array_free(block);
+    };
     {
-        var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+        var parts: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (parts[0..K]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -586,12 +590,12 @@ pub fn shortlistProposalRows(
         var cat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cat);
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
-        errdefer _ = mlx.mlx_array_free(block);
         try mlx.check(mlx.mlx_astype(&block, cat, .float32, s));
     }
     // The suppress mask already applied to the coarse readout.
     var draft = sampling;
     draft.suppress_mask = null;
+    block_owned = false; // `filteredProbsRows` takes ownership of `block`.
     const q_block = try filteredProbsRows(block, draft, s);
     defer _ = mlx.mlx_array_free(q_block);
 
@@ -605,8 +609,8 @@ pub fn shortlistProposalRows(
         picks = try drawRowsEach(logq, draws, s);
     }
 
-    var ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var qs: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var ids: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var qs: [trunk.MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     var done: usize = 0;
     errdefer for (0..done) |j| {
         if (ids[j].ctx != null) _ = mlx.mlx_array_free(ids[j]);
@@ -1226,7 +1230,29 @@ fn rowKeys(params: []const SamplingParams, keys: *[sampler_draw.max_rows][2]u32)
 fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     if (mlx.engine.isStream(s)) {
         var keys: [sampler_draw.max_rows][2]u32 = undefined;
-        return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+        if (draws.len <= sampler_draw.max_rows) {
+            return sampler_draw.rows(logp2d, 1.0, 1.0, 0, 0, try rowKeys(draws, &keys), s);
+        }
+        const sh = mlx.getShape(logp2d);
+        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(draws.len))) return error.SamplerDrawUnsupported;
+        const max_chunks = (trunk.MAX_BATCH_ROWS + sampler_draw.max_rows - 1) / sampler_draw.max_rows;
+        var chunks: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_chunks: usize = 0;
+        defer for (chunks[0..n_chunks]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var off: usize = 0;
+        while (off < draws.len) {
+            if (n_chunks >= chunks.len) return error.SamplerDrawUnsupported;
+            const len = @min(sampler_draw.max_rows, draws.len - off);
+            var slice = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(slice);
+            try mlx.check(mlx.mlx_slice(&slice, logp2d, &[_]c_int{ @intCast(off), 0 }, 2, &[_]c_int{ @intCast(off + len), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            chunks[n_chunks] = try sampler_draw.rows(slice, 1.0, 1.0, 0, 0, try rowKeys(draws[off..][0..len], &keys), s);
+            n_chunks += 1;
+            off += len;
+        }
+        return concatLogitRows(chunks[0..n_chunks], s);
     }
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
@@ -1487,7 +1513,7 @@ pub fn topRanksDescending(
     const v: usize = @intCast(shape[shape.len - 1]);
     const want: usize = @min(@as(usize, m), v);
     if (want == 0) return error.EmptyShortlist;
-    const chunk = shortlistChunkWidth(v, want);
+    const chunk = if (want == nucleus_width and v > want) @min(shortlistChunkWidth(v, want), (v - 1) / want) else shortlistChunkWidth(v, want);
     const groups = (v + chunk - 1) / chunk;
 
     // Nothing left to win once the candidate set is the row itself.
@@ -1604,6 +1630,7 @@ pub fn applyTopK(res: *mlx.mlx_array, logits: mlx.mlx_array, k: u32, s: mlx.mlx_
     // with the k-th, and bf16 logits tie at the top constantly on a 250k vocab —
     // top_k 1 stopped being greedy.
     const shape = mlx.getShape(logits);
+    if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
     const v: usize = @intCast(shape[shape.len - 1]);
     if (k == 0 or k >= v) return mlx.check(mlx.mlx_array_set(res, logits));
     var vals = mlx.mlx_array_new();
@@ -1688,15 +1715,102 @@ fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_
 /// and the cutoff is exact without ranking the row; 0 means the row is unfiltered
 /// and the nucleus is unbounded.
 pub fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bound: u32, s: mlx.mlx_stream) !void {
+    _ = try applyTopPRoute(res, logits, top_p, nucleus_bound, true, s);
+}
+
+const nucleus_width = 256;
+
+/// Returns whether the unbounded shortlist succeeded. Tests can disable it
+/// to compare the same input with the original full ranking.
+pub fn applyTopPRoute(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bound: u32, allow_shortlist: bool, s: mlx.mlx_stream) !bool {
+    if (top_p >= 1) {
+        try applyTopK(res, logits, nucleus_bound, s);
+        return false;
+    }
     const shape = mlx.getShape(logits);
+    if (shape.len == 0 or shape.len > SAMPLER_MAX_NDIM) return error.UnsupportedSamplerRank;
     const v: usize = @intCast(shape[shape.len - 1]);
     const bounded = nucleus_bound > 0 and nucleus_bound < v;
+    const cutoff = @max(top_p, std.math.floatMin(f32));
+    // Cooler draws have their own fused kernel. Never force an evaluation
+    // inside an engine stream. MLX pays one scalar readback for the batch.
+    if (allow_shortlist and !bounded and v > nucleus_width and v <= 524288 and
+        std.math.isFinite(top_p) and !mlx.engine.isStream(s))
+    {
+        if (try tryNucleus(res, logits, cutoff, v, s)) return true;
+    }
+    try rankedNucleus(res, logits, cutoff, if (bounded) nucleus_bound else 0, s);
+    return false;
+}
 
+fn tryNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, cutoff: f32, v: usize, s: mlx.mlx_stream) !bool {
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
-    if (bounded) {
+    try topRanksDescending(&vals, &ids, logits, nucleus_width, s);
+
+    // Normalize before gathering. Subtracting a rounded logsumexp can
+    // destroy the entire fractional part for large common logit offsets.
+    var wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wide);
+    try mlx.check(mlx.mlx_astype(&wide, logits, .float32, s));
+    var full = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(full);
+    try mlx.check(mlx.mlx_softmax_axis(&full, wide, -1, true, s));
+    var probs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probs);
+    try mlx.check(mlx.mlx_take_along_axis(&probs, full, ids, -1, s));
+    var above = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(above);
+    try mlx.check(mlx.mlx_cumsum(&above, probs, -1, false, false, s));
+    var mass = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mass);
+    try mlx.check(mlx.mlx_add(&mass, above, probs, s));
+
+    // Permuting a positive f32 reduction changes rounding. Budget both
+    // orders of the normalizer and prefix scan (unit roundoff eps/2).
+    // Limit v above so v * eps <= 1/16 and leave slack for division.
+    const guard = 2.5 * std.math.floatEps(f32) * @as(f32, @floatFromInt(v + nucleus_width));
+    const threshold = try mlx.newFloat(cutoff);
+    defer _ = mlx.mlx_array_free(threshold);
+    const margin = try mlx.newFloat(guard * cutoff);
+    defer _ = mlx.mlx_array_free(margin);
+    var delta = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(delta);
+    try mlx.check(mlx.mlx_subtract(&delta, mass, threshold, s));
+    var distance = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(distance);
+    try mlx.check(mlx.mlx_abs(&distance, delta, s));
+    var clear = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clear);
+    try mlx.check(mlx.mlx_greater(&clear, distance, margin, s));
+    var last = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(last);
+    try sliceLastAxis(&last, mass, nucleus_width - 1, nucleus_width, s);
+    var covered = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(covered);
+    try mlx.check(mlx.mlx_greater_equal(&covered, last, threshold, s));
+    var safe = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(safe);
+    try mlx.check(mlx.mlx_logical_and(&safe, clear, covered, s));
+    var all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all);
+    try mlx.check(mlx.mlx_all(&all, safe, false, s));
+    try mlx.check(mlx.mlx_array_eval(all));
+    var ok = false;
+    try mlx.check(mlx.mlx_array_item_bool(&ok, all));
+    if (!ok) return false;
+    try scatterNucleus(res, logits, ids, above, threshold, s);
+    return true;
+}
+
+fn rankedNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bound: u32, s: mlx.mlx_stream) !void {
+    var vals = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vals);
+    var ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids);
+    if (nucleus_bound != 0) {
         try topRanksDescending(&vals, &ids, logits, nucleus_bound, s);
     } else {
         try ranksDescending(&ids, logits, s);
@@ -1722,6 +1836,11 @@ pub fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus
     try mlx.check(mlx.mlx_cumsum(&above, probs, -1, false, false, s));
     const threshold = try mlx.newFloat(@max(top_p, std.math.floatMin(f32)));
     defer _ = mlx.mlx_array_free(threshold);
+    try scatterNucleus(res, logits, ids, above, threshold, s);
+}
+
+fn scatterNucleus(res: *mlx.mlx_array, logits: mlx.mlx_array, ids: mlx.mlx_array, above: mlx.mlx_array, threshold: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    const shape = mlx.getShape(logits);
     var in_nucleus = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(in_nucleus);
     try mlx.check(mlx.mlx_less(&in_nucleus, above, threshold, s));
