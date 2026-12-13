@@ -270,9 +270,9 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
         fn smallestExpertBytes(self: *const Engine) u64 {
             var least: u64 = std.math.maxInt(u64);
             for (self.layers, 0..) |*layer, li| {
-                const gl = layer.grouped orelse continue;
-                if (!layer.active) continue;
-                for (0..gl.expertCount()) |e| {
+                if (!layer.active or !prefetchable(self, @intCast(li))) continue;
+                const experts: usize = if (layer.grouped) |gl| gl.expertCount() else layer.cache.expert_to_slot.len;
+                for (0..experts) |e| {
                     if (self.isDropped(@intCast(li), @intCast(e))) continue;
                     least = @min(least, expertReadBytes(self, @intCast(li), @intCast(e)));
                 }
@@ -283,7 +283,9 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
         pub fn prefetchable(self: *const Engine, layer: u16) bool {
             if (layer >= self.layers.len) return false;
             const state = &self.layers[layer];
-            return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null and state.slabs.len == quant.component_count;
+            if (!state.active or state.borrowed or state.resident_map.ctx != null) return false;
+            // A rate-grouped pool, or a uniform layer's one cache (every component's slab there).
+            return if (state.grouped != null) state.slabs.len == quant.component_count else state.slabs.len == self.store.componentCount() and state.slabs.len > 0;
         }
 
         /// The visits/layers a prediction made `lead` steps ahead can fill. Identical to `lead..layers.len` when

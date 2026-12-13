@@ -450,6 +450,14 @@ pub const SpecState = struct {
     mtp_depth_free: u32 = 0,
 };
 
+pub const ExpertPrefetch = struct {
+    lead: u8 = 0,
+    n: u8 = 8,
+    m: u8 = 1,
+    /// A softmax router has no score bias: zeros, one per expert.
+    zero_bias: []f32 = &.{},
+};
+
 pub const Trunk = struct {
     /// The arch this model was loaded as, stamped once by `life.init`; every dispatch reads it.
     arch: arch_registry.Tag = undefined,
@@ -499,6 +507,10 @@ pub const Trunk = struct {
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
     fwd_gen: u64 = 0,
     expert_stream: ?*expert_stream_mod.Engine = null,
+    /// Decode-width next-layer expert prefetch (`SUSHI_QWEN_PREFETCH`): layer `l`'s router input scored by layer
+    /// `l + lead`'s router, read on the host with `l`'s ids, queues the predicted misses on the engine's prefetcher.
+    /// `lead == 0` is off.
+    expert_prefetch: ExpertPrefetch = .{},
     expert_bf16_kernels: bool = true,
     imatrix: ?*imatrix_capture.Collector = null,
 
@@ -1074,6 +1086,8 @@ pub const Trunk = struct {
         // A model that goes, by whatever path, leaves no turn or cap in force on its budget slot.
         mlx.engine.forgetSlot(&self.cooler_budget);
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
+        if (self.expert_prefetch.zero_bias.len > 0) self.allocator.free(self.expert_prefetch.zero_bias);
+        self.expert_prefetch = .{};
         self.releaseCells();
         self.releaseJoinedVerifyLogits();
         self.closures.deinit();

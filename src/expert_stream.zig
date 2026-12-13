@@ -95,6 +95,17 @@ fn lentReading() i64 {
     return -@as(i64, @intCast(gpu_mem.activeBytes())) + @as(i64, @intCast(gpu_mem.engineFree()));
 }
 
+pub const AheadStats = struct {
+    /// Lookahead reads started, experts they read, and of those the experts the layer's route then used.
+    started: u64 = 0,
+    experts: u64 = 0,
+    used: u64 = 0,
+    /// Misses the route still read itself, and how long the host waited for a lookahead to finish.
+    residual: u64 = 0,
+    wait_ns: u64 = 0,
+    read_ns: u64 = 0,
+};
+
 pub const Prepared = struct {
     allocator: std.mem.Allocator,
     gate: mlx.mlx_array = .{ .ctx = null },
@@ -217,6 +228,19 @@ pub const Engine = struct {
     prefetcher: ?*Prefetcher = null,
     fds: []std.c.fd_t = &.{},
     union_slabs: []SlabOperand = &.{},
+    /// Wide-prefill lookahead (`enablePrefillAhead`): a second union workspace that the next layer's predicted
+    /// uncached experts are read into while the GPU runs this layer; `prepareSlab` swaps it in for that layer.
+    union_ahead: []SlabOperand = &.{},
+    /// The layer `union_ahead` holds experts of, while its read runs or until that layer's route takes it.
+    ahead_layer: ?u16 = null,
+    ahead_running: bool = false,
+    ahead_bytes: u64 = 0,
+    /// Per expert: its position in `union_ahead`, or -1.
+    ahead_pos: []i32 = &.{},
+    /// Per union member of the route being prepared: its position in the swapped-in workspace.
+    ahead_union_pos: []u16 = &.{},
+    ahead_spans: std.ArrayList(io_mod.FillSpan) = .empty,
+    ahead_stats: AheadStats = .{},
     /// The union workspace of the rate-grouped layers: sized for the largest of them. A resident pack makes it only
     /// while a layer is released (`borrowLayer`), sized for the layers that may be.
     grouped_union: []SlabOperand = &.{},
@@ -567,6 +591,16 @@ pub const Engine = struct {
         for (self.union_slabs) |*operand| operand.destroy(self.allocator, self.s);
         if (self.union_slabs.len != 0) self.allocator.free(self.union_slabs);
         self.union_slabs = &.{};
+        for (self.union_ahead) |*operand| operand.destroy(self.allocator, self.s);
+        if (self.union_ahead.len != 0) self.allocator.free(self.union_ahead);
+        self.union_ahead = &.{};
+        if (self.ahead_pos.len != 0) self.allocator.free(self.ahead_pos);
+        self.ahead_pos = &.{};
+        if (self.ahead_union_pos.len != 0) self.allocator.free(self.ahead_union_pos);
+        self.ahead_union_pos = &.{};
+        self.ahead_spans.deinit(self.allocator);
+        self.ahead_spans = .empty;
+        self.ahead_layer = null;
         for (self.grouped_union) |*operand| operand.destroy(self.allocator, self.s);
         if (self.grouped_union.len != 0) self.allocator.free(self.grouped_union);
         self.grouped_union = &.{};
@@ -719,6 +753,8 @@ pub const Engine = struct {
     }
 
     pub fn finishForward(self: *Engine, rows: usize) void {
+        // A lookahead no layer of this forward took (the forward ended first) is dropped before the next one.
+        if (self.ahead_running or self.ahead_layer != null) _ = prepare_ops.joinPrefillAhead(self, null);
         self.forward_count += 1;
         const wall_ns = self.forward_clock.lap() -| self.hosted_overshoot_ns_forward;
         var acc = Breakdown{
@@ -779,6 +815,11 @@ pub const Engine = struct {
             @as(f64, @floatFromInt(fills.pread_ns)) / 1e9,
             @as(f64, @floatFromInt(self.fill_ns_total)) / 1e9,
         });
+        if (self.union_ahead.len != 0) {
+            const a = self.ahead_stats;
+            log.info("[expert-stream] prefill-ahead: {d} reads, {d} experts read ahead, {d} of them used, {d} residual misses; read {d:.1} ms, the host waited {d:.1} ms\n", .{ a.started, a.experts, a.used, a.residual, @as(f64, @floatFromInt(a.read_ns)) / 1e6, @as(f64, @floatFromInt(a.wait_ns)) / 1e6 });
+        }
+        if (self.prefetcher) |pf| log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped for lack of credit) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
         log.info("[expert-stream] route forward={d} rows={d} probe={} linear n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2} full n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2}\n", .{
             acc.forward,
             acc.rows,
@@ -843,6 +884,26 @@ pub const Engine = struct {
 
     pub fn prepareHost(self: *Engine, layer_index: u16, occurrences: []const u16) !Prepared {
         return prepare_ops.prepareHost(self, layer_index, occurrences);
+    }
+
+    /// Makes the second union workspace wide-prefill lookahead reads into (`startPrefillAhead`).
+    pub fn enablePrefillAhead(self: *Engine) !void {
+        return prepare_ops.enablePrefillAhead(self);
+    }
+
+    pub fn prefillAheadOn(self: *const Engine) bool {
+        return self.union_ahead.len != 0;
+    }
+
+    /// Starts reading `predicted`'s experts of `layer_index` that its cache lacks into the lookahead workspace, in the
+    /// background; best effort. The layer's `prepareHost` joins it.
+    pub fn startPrefillAhead(self: *Engine, layer_index: u16, predicted: []const u16) void {
+        prepare_ops.startPrefillAhead(self, layer_index, predicted);
+    }
+
+    /// Waits for a running lookahead read and drops what it read.
+    pub fn dropPrefillAhead(self: *Engine) void {
+        _ = prepare_ops.joinPrefillAhead(self, null);
     }
 
     pub fn canDecodeOverlap(self: *const Engine, layer_index: u16) bool {

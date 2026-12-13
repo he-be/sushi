@@ -14,6 +14,7 @@ const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
 const traits = @import("../arch/traits.zig");
 const Trunk = trunk.Trunk;
+const log = @import("../log.zig");
 
 pub const model_types = chat.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
@@ -185,10 +186,54 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     if (xfm.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
+        if (!held) try startDecodePrefetch(allocator, &xfm, eng);
+        if (!held) if (std.c.getenv("SUSHI_QWEN_PREFILL_AHEAD")) |v| if (v[0] == '1') {
+            // A second union workspace (one layer's every expert) the next layer's predicted misses read into.
+            if (eng.enablePrefillAhead()) {
+                log.info("[qwen4] prefill lookahead on: +{d:.2} GB workspace; a wide route reads the next layer's predicted misses behind the GPU\n", .{@as(f64, @floatFromInt(eng.geometry.kept())) * @as(f64, @floatFromInt(eng.plan.expert_bytes)) / 1e9});
+            } else |e| log.warn("[qwen4] prefill lookahead off: {s}\n", .{@errorName(e)});
+        };
     }
     // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs before serving.
     if (held) mlx.engine.touchSync();
     return xfm;
+}
+
+/// `SUSHI_QWEN_PREFETCH=pct[,lead[,n[,m]]]` (MLX engine only): arms the engine's expert prefetcher at `pct`% of the
+/// probed SSD read rate and has each decode-width MoE layer predict layer `l + lead`'s picks from its own router input
+/// (default lead 1, the top `n` = 8 candidates, the first `m` = 1 a row lacks).
+fn startDecodePrefetch(allocator: std.mem.Allocator, xfm: *Trunk, eng: *@import("../expert_stream.zig").Engine) !void {
+    const spec = std.mem.span(std.c.getenv("SUSHI_QWEN_PREFETCH") orelse return);
+    var it = std.mem.tokenizeScalar(u8, spec, ',');
+    var vals = [4]u8{ 0, 1, 8, 1 };
+    var i: usize = 0;
+    while (it.next()) |tok| : (i += 1) {
+        if (i >= vals.len) break;
+        vals[i] = std.fmt.parseInt(u8, tok, 10) catch {
+            log.warn("[qwen4] SUSHI_QWEN_PREFETCH={s}: expected pct[,lead[,n[,m]]]\n", .{spec});
+            return;
+        };
+    }
+    const pct = @min(vals[0], 100);
+    const lead = vals[1];
+    const n = @min(@max(vals[2], 1), @import("../expert_stream.zig").Prefetcher.cand_max);
+    const m = @max(vals[3], 1);
+    if (pct == 0 or lead == 0) return;
+    // The engine's read-rate probe walks rate-grouped pools only; a uniform Qwen pack takes the internal SSD's rate.
+    const gbps: f64 = if (std.c.getenv("SUSHI_QWEN_PREFETCH_GBPS")) |v| std.fmt.parseFloat(f64, std.mem.span(v)) catch 3.0 else 3.0;
+    const targets = eng.prefetchTargets(lead);
+    if (targets == 0) {
+        log.info("[qwen4] expert prefetch off (no prefetchable streamed layers)\n", .{});
+        return;
+    }
+    eng.startPrefetch(@import("../prefetch_plan.zig").PrefetchCredit.init(pct, gbps * 1e9, targets)) catch |e| {
+        log.warn("[qwen4] expert prefetch off: {s}\n", .{@errorName(e)});
+        return;
+    };
+    const zeros = try allocator.alloc(f32, xfm.config.num_experts);
+    @memset(zeros, 0);
+    xfm.expert_prefetch = .{ .lead = lead, .n = n, .m = m, .zero_bias = zeros };
+    log.info("[qwen4] decode prefetch on: {d}% of {d:.1} GB/s over {d} layers; layer l predicts layer l+{d}, top {d} candidates, {d} a row lacks\n", .{ pct, gbps, targets, lead, n, m });
 }
 
 pub fn deinit(xfm: Model) void {

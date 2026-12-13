@@ -887,6 +887,81 @@ pub fn PrepareFor(comptime Deps: type) type {
             return prepareSlab(self, layer_index, occurrences, true);
         }
 
+        pub fn enablePrefillAhead(self: *Engine) !void {
+            if (self.union_ahead.len != 0) return;
+            if (self.union_slabs.len == 0) return error.MissingExpertSlab;
+            self.union_ahead = try slabs_mod.createSlabSet(self.allocator, &self.store, self.geometry.kept(), self.s);
+            errdefer {
+                for (self.union_ahead) |*operand| operand.destroy(self.allocator, self.s);
+                self.allocator.free(self.union_ahead);
+                self.union_ahead = &.{};
+            }
+            self.ahead_pos = try self.allocator.alloc(i32, self.geometry.experts);
+            @memset(self.ahead_pos, -1);
+            self.ahead_union_pos = try self.allocator.alloc(u16, self.geometry.experts);
+        }
+
+        /// Waits for a running lookahead read; true when the lookahead workspace now holds `layer`'s experts. Any
+        /// other layer's lookahead (or `layer == null`) is dropped.
+        pub fn joinPrefillAhead(self: *Engine, layer: ?u16) bool {
+            if (self.ahead_running) {
+                var clock = Clock.init();
+                const out = (self.prefill_task orelse unreachable).waitAndTake();
+                self.ahead_running = false;
+                self.ahead_stats.wait_ns += clock.lap();
+                self.ahead_stats.read_ns += out.elapsed_ns;
+                self.fill_ns_total += out.elapsed_ns;
+                self.fill_bytes_total += self.ahead_bytes;
+                if (out.err != null) self.ahead_layer = null;
+            }
+            const held = self.ahead_layer orelse return false;
+            if (layer == null or held != layer.?) {
+                self.ahead_layer = null;
+                return false;
+            }
+            return true;
+        }
+
+        pub fn startPrefillAhead(self: *Engine, layer_index: u16, predicted: []const u16) void {
+            if (self.union_ahead.len == 0) return;
+            _ = joinPrefillAhead(self, null);
+            if (layer_index >= self.layers.len or self.warm_cache_only) return;
+            const layer = &self.layers[layer_index];
+            if (!layer.active or layer.grouped != null or layer.borrowed) return;
+            const n = self.store.componentCount();
+            if (self.union_ahead.len != n or layer.slabs.len != n) return;
+            self.prefetchWait(layer_index);
+            const kept = self.geometry.kept();
+            @memset(self.ahead_pos, -1);
+            self.ahead_spans.clearRetainingCapacity();
+            var count: usize = 0;
+            var bytes: u64 = 0;
+            for (predicted) |expert| {
+                if (expert >= self.ahead_pos.len or self.ahead_pos[expert] >= 0 or self.isDropped(layer_index, expert)) continue;
+                const raw = layer.cache.expert_to_slot[expert];
+                if (raw >= 0 and layer.cache.ready[@intCast(raw)]) continue;
+                if (count == kept) break;
+                for (0..n) |ci| {
+                    if (!self.union_ahead[ci].present) continue;
+                    const source = self.store.spanAt(layer_index, expert, ci);
+                    const dst = self.union_ahead[ci].slotBytes(count);
+                    self.ahead_spans.append(self.allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr }) catch return;
+                    bytes += source.len;
+                }
+                self.ahead_pos[expert] = @intCast(count);
+                count += 1;
+            }
+            if (count == 0) return;
+            const task = ensurePrefillTask(self) catch return;
+            const plan = io_mod.FillPlan.init(self.allocator, self.ahead_spans.items, COALESCE_MAX, task.pool.opts.workers, false) catch return;
+            task.submit(plan);
+            self.ahead_running = true;
+            self.ahead_layer = layer_index;
+            self.ahead_bytes = bytes;
+            self.ahead_stats.started += 1;
+            self.ahead_stats.experts += count;
+        }
+
         fn prepareSlab(self: *Engine, layer_index: u16, occurrences: []const u16, wide: bool) !Prepared {
             const layer = &self.layers[layer_index];
             if (!layer.active) return error.ExpertLayerAbsent;
@@ -903,6 +978,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
             const n = self.store.componentCount();
             if (layer.slabs.len != n) return error.MissingExpertSlab;
+            const ahead_held = joinPrefillAhead(self, layer_index);
 
             var clamped_buf: ?[]u16 = null;
             defer if (clamped_buf) |b| self.allocator.free(b);
@@ -926,6 +1002,26 @@ pub fn PrepareFor(comptime Deps: type) type {
             // A store with no union workspace serves routes of at most its cache's slots (`Geometry.union_within_cache`).
             if (use_union and self.geometry.union_within_cache) return error.RouteWiderThanCache;
             if (use_union and self.union_slabs.len != n) return error.MissingExpertSlab;
+            // The lookahead read this layer's predicted misses into the other workspace: it becomes the union, its
+            // experts keep their positions and every other member takes a position after them.
+            const use_ahead = ahead_held and use_union and self.union_ahead.len == n;
+            self.ahead_layer = null;
+            if (use_ahead) {
+                std.mem.swap([]SlabOperand, &self.union_slabs, &self.union_ahead);
+                var next: u16 = 0;
+                for (self.ahead_pos) |p| next = @max(next, @as(u16, @intCast(p + 1)));
+                for (resolution.bindings, 0..) |binding, bi| {
+                    const p = self.ahead_pos[binding.expert];
+                    if (p >= 0) {
+                        self.ahead_union_pos[bi] = @intCast(p);
+                        if (!binding.hit) self.ahead_stats.used += 1;
+                    } else {
+                        self.ahead_union_pos[bi] = next;
+                        next += 1;
+                    }
+                }
+                if (next > self.geometry.kept()) return error.RouteWiderThanCache;
+            }
             const read_set = if (use_union) self.union_slabs else layer.slabs;
 
             const read_set_idx = try txn.beginSlabs(read_set, .present_only);
@@ -936,7 +1032,8 @@ pub fn PrepareFor(comptime Deps: type) type {
             };
 
             var misses: u64 = 0;
-            for (resolution.bindings, 0..) |binding, position| {
+            for (resolution.bindings, 0..) |binding, bi| {
+                const position: usize = if (use_ahead) self.ahead_union_pos[bi] else bi;
                 if (binding.hit and use_union) {
                     const slot = binding.slot orelse return error.ExpertBindingMissing;
                     for (0..n) |ci| {
@@ -947,6 +1044,9 @@ pub fn PrepareFor(comptime Deps: type) type {
                 }
                 if (binding.hit) continue;
                 misses += 1;
+                // Read ahead already: its bytes sit at its position.
+                if (use_ahead and self.ahead_pos[binding.expert] >= 0) continue;
+                if (use_ahead) self.ahead_stats.residual += 1;
                 for (0..n) |ci| {
                     if (!read_set[ci].present) continue;
                     const source = self.store.spanAt(layer_index, binding.expert, ci);
@@ -961,8 +1061,9 @@ pub fn PrepareFor(comptime Deps: type) type {
             try runFill(self, layer_index, self.fill_scratch.spans.items);
 
             if (use_union) {
-                for (resolution.bindings, 0..) |binding, position| {
+                for (resolution.bindings, 0..) |binding, bi| {
                     if (binding.hit) continue;
+                    const position: usize = if (use_ahead) self.ahead_union_pos[bi] else bi;
                     const slot = binding.slot orelse continue;
                     txn.markIoStarted();
                     for (0..n) |ci| {
@@ -979,7 +1080,9 @@ pub fn PrepareFor(comptime Deps: type) type {
             const remapped_buf = try self.allocRemapped(eff_occurrences.len);
             errdefer self.releaseRemappedBuf(remapped_buf);
             const remapped = remapped_buf.slice;
-            if (use_union) {
+            if (use_ahead) {
+                for (remapped, resolution.remapped) |*dst, bi| dst.* = self.ahead_union_pos[bi];
+            } else if (use_union) {
                 @memcpy(remapped, resolution.remapped);
             } else {
                 for (eff_occurrences, 0..) |expert, i| {

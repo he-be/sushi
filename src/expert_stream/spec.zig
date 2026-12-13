@@ -214,6 +214,8 @@ pub fn SpecFor(comptime Engine: type) type {
         /// (including `bf16_fused` and `bf16_individual`).
         fn uniformLayer(self: *Engine, layer_index: u16) ?*LayerState {
             if (layer_index >= self.layers.len) return null;
+            // A prefetch job may be rewriting this layer's cache map (`Prefetcher.fillUniformJob`).
+            self.prefetchWait(layer_index);
             const layer = &self.layers[layer_index];
             if (!layer.active or layer.grouped != null or layer.slabs.len != self.store.componentCount()) return null;
             return layer;

@@ -572,15 +572,20 @@ pub const StreamMoe = struct {
     swap_logits: mlx.mlx_array,
     result: mlx.mlx_array,
     picked: mlx.mlx_array = .{ .ctx = null },
+    /// Layer `pred_layer`'s router logits on this layer's input, f32 `[rows, experts]` (`expertPrefetchLogits`).
+    pred: mlx.mlx_array = .{ .ctx = null },
+    pred_layer: u16 = 0,
+    /// `pred` is a wide route's predicted top-k ids (int32 `[rows * k]`) for the lookahead read, not decode logits.
+    pred_wide: bool = false,
     map: ?[]const i32,
     detail: expert_metrics.RouteDetail,
 
     fn retain(self: *const StreamMoe) !StreamMoe {
         var out = self.*;
-        inline for (.{ "expert_x", "inds", "norm_scores", "ids", "shared", "swap_logits", "result", "picked" }) |name|
+        inline for (.{ "expert_x", "inds", "norm_scores", "ids", "shared", "swap_logits", "result", "picked", "pred" }) |name|
             @field(out, name) = .{ .ctx = null };
         errdefer out.deinit();
-        inline for (.{ "expert_x", "inds", "norm_scores", "ids", "shared", "swap_logits", "result", "picked" }) |name| {
+        inline for (.{ "expert_x", "inds", "norm_scores", "ids", "shared", "swap_logits", "result", "picked", "pred" }) |name| {
             const arr = @field(self, name);
             if (arr.ctx != null) @field(out, name) = try standinRef(arr);
         }
@@ -589,7 +594,7 @@ pub const StreamMoe = struct {
     }
 
     pub fn deinit(self: *StreamMoe) void {
-        inline for (.{ "expert_x", "inds", "norm_scores", "ids", "shared", "swap_logits", "result", "picked" }) |name| {
+        inline for (.{ "expert_x", "inds", "norm_scores", "ids", "shared", "swap_logits", "result", "picked", "pred" }) |name| {
             const arr = @field(self, name);
             if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
         }
@@ -619,6 +624,87 @@ fn swapMissedExperts(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16
         moe_stream_compute.expert_swap_last_report = moe_stream_compute.expert_swap_total_ids;
         log.info("[expert-swap] swapped {d} of {d} routed ids so far\n", .{ moe_stream_compute.expert_swap_total_swapped, moe_stream_compute.expert_swap_total_ids });
     }
+}
+
+/// The target layer of a decode-width prefetch prediction made on `layer`'s router input, or null when off, too wide,
+/// past the last layer, dense, or not prefetchable now.
+fn expertPrefetchTarget(self: *const Trunk, engine: *expert_stream_mod.Engine, layer: u16, rows: c_int) ?u16 {
+    const pf = self.expert_prefetch;
+    if (pf.lead == 0 or pf.zero_bias.len == 0 or self.imatrix != null) return null;
+    if (rows <= 0 or rows > sushi_exl3.kernels.DECODE_ROWS_MAX or rows > expert_stream_mod.Prefetcher.rows_max) return null;
+    const layers = self.moe_layers orelse return null;
+    const target = @as(usize, layer) + pf.lead;
+    if (target >= layers.len or layers[target].mlp != .moe) return null;
+    if (!engine.canPrefetch(@intCast(target))) return null;
+    return @intCast(target);
+}
+
+/// Layer `target`'s router logits on `router_x`, f32 `[rows, experts]` and contiguous, for the host to rank.
+fn expertPrefetchLogits(self: *Trunk, router_x: mlx.mlx_array, target: u16, rows: c_int) !mlx.mlx_array {
+    const logits = try moeRouterLogits(self, router_x, &self.moe_layers.?[target].mlp.moe);
+    defer _ = mlx.mlx_array_free(logits);
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, logits, .float32, self.s));
+    var r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r);
+    try mlx.check(mlx.mlx_reshape(&r, f, &[_]c_int{ rows, @intCast(self.config.num_experts) }, 2, self.s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_contiguous(&out, r, false, self.s));
+    return out;
+}
+
+fn startPrefillAheadFrom(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16, pred: mlx.mlx_array) void {
+    mlx.check(mlx.mlx_array_eval(pred)) catch return;
+    const ids_ptr = mlx.mlx_array_data_int32(pred) orelse return;
+    const ids = ids_ptr[0..@intCast(mlx.mlx_array_size(pred))];
+    const experts: usize = @intCast(self.config.num_experts);
+    var seen: [1024]bool = @splat(false);
+    var list: [1024]u16 = undefined;
+    if (experts > seen.len) return;
+    var count: usize = 0;
+    for (ids) |id| {
+        if (id < 0 or id >= experts) continue;
+        const e: usize = @intCast(id);
+        if (seen[e]) continue;
+        seen[e] = true;
+        list[count] = @intCast(e);
+        count += 1;
+    }
+    engine.startPrefillAhead(layer, list[0..count]);
+}
+
+/// The rows from which a wide prefill route predicts the next layer's experts for the lookahead read.
+const ahead_rows_min: c_int = 256;
+
+/// Layer `layer + 1` for a wide route's lookahead read, or null when the engine has no lookahead workspace, the route
+/// is narrow, or the next layer is dense or past the last.
+fn prefillAheadTarget(self: *const Trunk, engine: *const expert_stream_mod.Engine, layer: u16, rows: c_int) ?u16 {
+    if (!engine.prefillAheadOn() or self.imatrix != null or rows < ahead_rows_min) return null;
+    const layers = self.moe_layers orelse return null;
+    const target = @as(usize, layer) + 1;
+    if (target >= layers.len or target >= engine.layers.len or layers[target].mlp != .moe) return null;
+    return @intCast(target);
+}
+
+/// Layer `target`'s top-k picks on `router_x`, int32 and contiguous: the experts its route will most likely want.
+fn prefillAheadIds(self: *Trunk, router_x: mlx.mlx_array, target: u16) !mlx.mlx_array {
+    const logits = try moeRouterLogits(self, router_x, &self.moe_layers.?[target].mlp.moe);
+    defer _ = mlx.mlx_array_free(logits);
+    const routing = try moeRoutingUncompiled(self, logits, @intCast(self.config.num_experts_per_tok));
+    defer {
+        _ = mlx.mlx_array_free(routing.inds);
+        _ = mlx.mlx_array_free(routing.norm_scores);
+        if (routing.gate_logit.ctx != null) _ = mlx.mlx_array_free(routing.gate_logit);
+    }
+    var ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids);
+    try mlx.check(mlx.mlx_astype(&ids, routing.inds, .int32, self.s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_contiguous(&out, ids, false, self.s));
+    return out;
 }
 
 fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, router_logits: mlx.mlx_array, mw: *const MoeMlpWeights) anyerror!mlx.mlx_array {
@@ -659,6 +745,14 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         return out;
     };
     const dry = mlx.engine.dryOn();
+    const pred_layer: ?u16 = if (dry) null else expertPrefetchTarget(self, engine, stream_ctx.layer, streamRows(mlx.getShape(inds)));
+    var pred = mlx.mlx_array{ .ctx = null };
+    defer if (pred.ctx != null) {
+        _ = mlx.mlx_array_free(pred);
+    };
+    if (pred_layer) |pl| pred = try expertPrefetchLogits(self, expert_x, pl, streamRows(mlx.getShape(inds)));
+    const ahead_layer: ?u16 = if (dry or pred_layer != null) null else prefillAheadTarget(self, engine, stream_ctx.layer, streamRows(mlx.getShape(inds)));
+    if (ahead_layer) |al| pred = try prefillAheadIds(self, expert_x, al);
     if (!dry and engine.routeProbeActive()) {
         try mlx.check(mlx.mlx_array_eval(expert_x));
         detail.x_wait_ns = sync_clock.lap();
@@ -681,12 +775,12 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
             picked_slots = pick.slots;
         } else |err| if (err != error.UnsupportedShape) return err;
     };
-    if (!dry and (shared_eligible or swap_logits.ctx != null)) {
+    if (!dry and (shared_eligible or swap_logits.ctx != null or pred.ctx != null)) {
         // The picked ids ride the ids' command buffer, so reading them never
         // waits on the experts queued behind them.
-        var early: [3]mlx.mlx_array = .{ ids_contiguous, undefined, undefined };
+        var early: [4]mlx.mlx_array = .{ ids_contiguous, undefined, undefined, undefined };
         var early_n: usize = 1;
-        for ([_]mlx.mlx_array{ swap_logits, spec_picked }) |extra| {
+        for ([_]mlx.mlx_array{ swap_logits, spec_picked, pred }) |extra| {
             if (extra.ctx == null) continue;
             early[early_n] = extra;
             early_n += 1;
@@ -734,6 +828,9 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         .swap_logits = swap_logits,
         .result = spec_result,
         .picked = spec_picked,
+        .pred = pred,
+        .pred_layer = pred_layer orelse ahead_layer orelse 0,
+        .pred_wide = ahead_layer != null,
         .map = spec_host,
         .detail = detail,
     };
@@ -773,6 +870,11 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
             if (ids_ptr[i] < 0 or ids_ptr[i] >= self.config.num_experts) return error.ExpertOutOfRange;
             expert.* = @intCast(ids_ptr[i]);
         }
+        // The prediction rode the ids' command buffer: ranking it waits on nothing more.
+        if (work.pred.ctx != null and !work.pred_wide) {
+            const pf = self.expert_prefetch;
+            engine.issueRankedPrefetch(.logit, self.s, work.pred_layer, work.pred, pf.zero_bias, @intCast(self.config.num_experts_per_tok), pf.n, pf.m);
+        }
     }
     const routed_ids = if (!dry and spec_host != null) try self.allocator.dupe(u16, occurrences) else &[_]u16{};
     defer if (routed_ids.len > 0) self.allocator.free(routed_ids);
@@ -791,6 +893,8 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
         break :blk try engine.prepareDry(stream_ctx.layer, occurrences, use_ws);
     } else try engine.prepareHost(stream_ctx.layer, occurrences);
     defer prepared.deinit();
+    // This layer's misses are in; the next layer's predicted ones read while the GPU runs this layer.
+    if (!dry and work.pred_wide and work.pred.ctx != null) startPrefillAheadFrom(self, engine, work.pred_layer, work.pred);
     const remapped_host = try self.allocator.alloc(i32, prepared.remapped.len);
     defer self.allocator.free(remapped_host);
     for (prepared.remapped, 0..) |slot, i| remapped_host[i] = slot;

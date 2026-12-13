@@ -342,8 +342,18 @@ pub const Prefetcher = struct {
         /// The experts the rows want of `layer`, best first, into `want` (`prefetch_plan.rankWanted`); the pool's ready
         /// experts and the dropped ones are not wanted.
         pub fn rankedWanted(self: *const Host, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize, want: []u16) usize {
-            const gl = self.layers[layer].grouped.?;
             var held: [prefetch_plan.candidates_max]bool = undefined;
+            const gl = self.layers[layer].grouped orelse {
+                // A uniform layer: one cache over every expert.
+                const cache = &self.layers[layer].cache;
+                for (cand, held[0..cand.len]) |expert, *h| {
+                    h.* = expert >= cache.expert_to_slot.len or self.isDropped(layer, expert) or blk: {
+                        const raw = cache.expert_to_slot[expert];
+                        break :blk raw >= 0 and cache.ready[@intCast(raw)];
+                    };
+                }
+                return prefetch_plan.rankWanted(cand, score, held[0..cand.len], rows, n, m, want);
+            };
             for (cand, held[0..cand.len]) |expert, *h| {
                 h.* = expert >= gl.expertCount() or self.isDropped(layer, expert) or blk: {
                     const g = gl.groups.groupOf(expert);
@@ -529,7 +539,8 @@ pub const Prefetcher = struct {
             self.mu.unlock(io);
         };
         const layer = &self.host.layers[job.layer];
-        const gl = layer.grouped orelse return;
+        if (layer.grouped == null) return self.fillUniformJob(job, &reserved);
+        const gl = layer.grouped.?;
         const n = quant.component_count;
         const count: usize = gl.groups.count;
         var want: [prefetch_plan.candidates_max]u16 = undefined;
@@ -611,6 +622,71 @@ pub const Prefetcher = struct {
         _ = self.jobs_run.fetchAdd(1, .monotonic);
         _ = self.experts_read.fetchAdd(admitted_experts, .monotonic);
     }
+
+    /// `fillJob` on a uniform layer (one cache over every expert, one slab per present component): the wanted experts
+    /// go into the cache's oldest unpinned slots. A slab the GPU still leases fails the job, leaving the cache as it was.
+    fn fillUniformJob(self: *Prefetcher, job: *const Job, reserved: *u64) !void {
+        const layer = &self.host.layers[job.layer];
+        const n = self.host.store.componentCount();
+        if (layer.slabs.len != n) return error.MissingExpertSlab;
+        var want: [prefetch_plan.candidates_max]u16 = undefined;
+        const total = @as(usize, job.rows) * job.n;
+        const ranked = self.host.rankedWanted(job.layer, job.cand[0..total], job.score[0..total], job.rows, job.n, job.m, &want);
+        if (ranked == 0) return;
+        var wanted: usize = 0;
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            self.credit.unreserve(reserved.*);
+            reserved.* = 0;
+            while (wanted < ranked and self.credit.take(self.host.expertReadBytes(job.layer, want[wanted]))) wanted += 1;
+        }
+        _ = self.experts_skipped.fetchAdd(ranked - wanted, .monotonic);
+        if (wanted == 0) return;
+
+        const allocator = self.host.allocator;
+        var txn = FillTxn.init(allocator, null);
+        defer txn.deinit();
+        try txn.captureSnapshot(&layer.cache, self.host.cache_snapshots);
+        var resolution = try layer.cache.resolvePrefetch(allocator, want[0..wanted]);
+        defer resolution.deinit(allocator);
+        if (resolution.workspace) return error.PrefetchTooWide;
+        var admitted_experts: usize = 0;
+        for (resolution.bindings) |binding| {
+            if (!binding.hit and binding.slot != null) admitted_experts += 1;
+        }
+        if (admitted_experts == 0) {
+            _ = txn.commit();
+            return;
+        }
+        const slab_set = try txn.beginSlabs(layer.slabs, .present_only);
+        var spans: std.ArrayList(io_mod.FillSpan) = .empty;
+        defer spans.deinit(allocator);
+        for (resolution.bindings) |binding| {
+            if (binding.hit) continue;
+            const slot = binding.slot orelse continue;
+            for (0..n) |ci| {
+                if (!layer.slabs[ci].present) continue;
+                const source = self.host.store.spanAt(job.layer, binding.expert, ci);
+                const dst = layer.slabs[ci].slotBytes(slot);
+                try spans.append(allocator, .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr });
+            }
+        }
+        {
+            var plan = try io_mod.FillPlan.init(allocator, spans.items, COALESCE_MAX, self.pool.opts.workers, false);
+            defer plan.deinit();
+            txn.markIoStarted();
+            try self.pool.run(self.host.fds, &plan);
+        }
+        try txn.retireSet(slab_set);
+        for (resolution.bindings) |binding| {
+            if (!binding.hit) if (binding.slot) |slot| layer.cache.markReady(slot);
+        }
+        _ = txn.commit();
+        _ = self.jobs_run.fetchAdd(1, .monotonic);
+        _ = self.experts_read.fetchAdd(admitted_experts, .monotonic);
+    }
 };
 
 /// Router activation used to rank speculative expert-prefetch candidates on the host.
@@ -619,6 +695,8 @@ pub const PickScore = enum {
     sigmoid,
     /// `sqrt(softplus(logit)) + bias + penalty` (with `softplus(x) = x` for `x > 20`).
     sqrt_softplus,
+    /// `logit + bias + penalty`: a softmax router ranks on its logits, its cache-bias penalty in logit units.
+    logit,
 };
 
 /// Ranks the `out.len` highest-scoring experts of `logits` (plus `bias` and optional cache-bias
@@ -638,6 +716,7 @@ pub fn rankPicks(
         const base: f32 = switch (mode) {
             .sigmoid => 1.0 / (1.0 + std.math.exp(-x)),
             .sqrt_softplus => @sqrt(if (x > 20) x else std.math.log1p(std.math.exp(x))),
+            .logit => x,
         };
         const score = base + b + (if (penalty) |p| p[e] else 0);
         if (std.math.isNan(score)) continue;
