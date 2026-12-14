@@ -1214,15 +1214,17 @@ fn mtpRowGrammarCommit(self: *Generator, c: *decode_constraints.Constraint, toke
 
 /// A constrained MTP request that reaches a serial block decodes serially for the rest of the request.
 fn mtpRowGrammarGoSerial(self: *Generator) void {
-    if (!self.spec_disabled_runtime) {
-        const why: []const u8 = if (self.mtp_serial_left > 0) "serial probe" else if (self.mtp_serial_exit != .none) "serial exit" else "spec disabled";
+    if (!self.mtp_serial_giveup_logged) {
+        self.mtp_serial_giveup_logged = true;
+        const why: []const u8 = if (self.mtp_serial_left > 0) "serial probe" else if (self.mtp_serial_exit != .none) "serial exit" else @tagName(self.spec_disable_reason);
         log.info("  [mtp] grammar: {s} -> serial for the rest of the request (round {d})\n", .{ why, self.mtp_grammar.rounds });
     }
     self.mtp_serial_left = 0;
     self.mtp_serial_exit = .none;
     self.spec_disabled_runtime = true;
     if (self.spec_disable_reason == .none) self.spec_disable_reason = .acceptance;
-    self.drafter_pending = true;
+    // `drafter_pending` is NOT set here: this runs on every serial tick, and the last round's commit (or prefill)
+    // already set it for the one pending token; the first serial step clears it once it emits that token.
 }
 
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
