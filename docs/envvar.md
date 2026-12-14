@@ -26,6 +26,7 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `SUSHI_LMHEAD_FULL` | `mimo2_shortlist.zig:25` | `1` reads the full lm_head instead of the greedy top-32 shortlist (MiMo; the shortlist is not certified exact) | once | yes: engine-mtp |
 | `SUSHI_LOOP_TRIM` | `scheduler/token_sink.zig:57` | default on: trims displayed loop-stop replies; `0` keeps the whole degenerate tail for strict bytes | once | yes: server-http-apis |
 | `SUSHI_MTP_ADAPTIVE_SERIAL` | `mtp_policy.zig:814` | default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once | yes: mimo2-perf |
+| `SUSHI_MTP_GRAMMAR` | `request_admission.zig` (`rowMaskedMtpHead`) | default on; `0` keeps a JSON-schema / `banned_strings` request on an MTP head serial | per request | yes: engine-mtp |
 | `SUSHI_MTP_DRAFT_HEAD_BITS` | `mtp.zig:122, mimo_mtp.zig:46` | coarse rerank readout width (default 3, MiMo 2; `0\|off` disables); verification is untouched | load | yes: mimo2-mtp |
 | `SUSHI_QSA_SCORE_SHEET_MB` | `qwen4_qsa_attn.zig:1242` | QSA block-score sheet budget in MB (default 256); the memory bill reads it too, and a moved value is logged | once | no |
 | `SUSHI_ROUND_COST_PERSIST` | `round_cost.zig:759` | `1` persists the measured MTP round-cost table across boots (default off) | once | yes: engine-mtp, mimo2-perf, qwen4-perf, ... |

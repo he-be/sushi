@@ -477,6 +477,10 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 - A root number ends only at EOS, so it is complete once terminable; the empty-mask disable in `Generator.nextConstrained`
   is the logged last resort (a new dead end gets a schema in the `no reachable grammar state is a dead end` test).
 - DeepSeek's DSpark verifies each row under that row's mask (`row_grammar.zig`), before and after the reasoning close; forced calls still disable spec.
+- Qwen4's MTP head does the same inside the JSON body (`Constraint.row_masks_body_only`, `mtp_round.mtpRowGrammarMask`):
+  t1 is sampled under the live mask, drafts stay unmasked, each verify row takes its mask (and `banned_strings` on top,
+  `banned_strings.State.rowApply`), and the verdict runs on the masked logits. A reasoning phase still to cross, a
+  serial block, or `SUSHI_MTP_GRAMMAR=0` decode serially ([engine-mtp](engine-mtp.md)).
 - Every schema-mask surface uses ONE thinking policy (`schemaMasksThinking`); tools present = no mask. Per-model
   grammar table lives on `LoadedModel`.
 - The parser owns what the grammar enforces (`json_schema.parseExplained`): it refuses by name a schema no value can

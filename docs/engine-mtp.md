@@ -114,8 +114,17 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
 - Qwen3.8-Flash-Next's DFlash2 drafter verifies through the same forward, per-position capture and `ssmRollbackFromCapture`
   (GDN, PLE and QSA state), so the invariant above holds for it unchanged; a drafter named with `--drafter` outranks the head (MTP is the default)
   ([qwen4-arch](qwen4-arch.md#dflash2)).
-- A grammar and a forced call disable spec (DeepSeek's DSpark drafts under a grammar, [dsv41-arch](dsv41-arch.md#dspark-grammar)); DFlash and the drafter also refuse a penalty. A request that
-  asked for MTP and runs without it logs `mtp=disabled (<reason>)`.
+- A forced call disables spec; DFlash and the drafter also refuse a penalty. A request that asked for MTP and runs
+  without it logs `mtp=disabled (<reason>)`.
+- A JSON schema (and `banned_strings`) rides MTP inside the JSON body (DeepSeek's DSpark also through the reasoning,
+  [dsv41-arch](dsv41-arch.md#dspark-grammar)). `mtp_round.mtpRowGrammarMask` reads the round's drafts on the host,
+  builds row r's mask after `t1, d1 .. dr` on a scratch grammar (`row_grammar.plan`; bans: `banned_strings.Row`),
+  cuts at the first forbidden draft and masks the verify logits before the verdict, so greedy, by-position and
+  Leviathan verdicts all draw the pending token from the masked target, and a forbidden draft has p = 0. The live
+  grammar takes only committed tokens (`mtpRowGrammarCommit`); nothing is rolled back. The pending token stays out of
+  the grammar (`drafter_pending`), so a serial step can take it: a serial block (probe, EV disable, `--max-mtp-ctx`)
+  is serial for the rest of the request, as the ramp back samples unmasked. Body-only: a protocol still in its
+  reasoning stays serial. `[mtp-grammar] rounds= cut= mask_ms=` per request; `SUSHI_MTP_GRAMMAR=0` turns it off.
 
 ## Cost and acceptance
 
