@@ -213,6 +213,10 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.pushToken(tok);
         }
+        fn publishConstraintSpan(raw: *anyopaque, token_index: u32, byte_offset: u32) void {
+            const s: *Slot = @ptrCast(@alignCast(raw));
+            s.publishConstraintSpan(token_index, byte_offset);
+        }
         fn markError(raw: *anyopaque, name: []const u8) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.markError(name);
@@ -271,6 +275,7 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .cancelled_prefill_sink = Callbacks.cancelledPrefillSink,
         .note_prefill_progress = Callbacks.notePrefillProgress,
         .push_token = Callbacks.pushToken,
+        .publish_constraint_span = Callbacks.publishConstraintSpan,
         .mark_error = Callbacks.markError,
         .prefix_view = slotPrefixViewOpaque,
     };

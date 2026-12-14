@@ -129,6 +129,7 @@ pub const PrefillSlot = struct {
     cancelled_prefill_sink: *const fn (*anyopaque) ?*Generator.CancelledCheckpointSink = noopSink,
     note_prefill_progress: *const fn (*anyopaque) void = noopUnary,
     push_token: *const fn (*anyopaque, u32) void = noopPushToken,
+    publish_constraint_span: *const fn (*anyopaque, u32, u32) void = noopPublishSpan,
     mark_error: *const fn (*anyopaque, []const u8) void = noopMarkError,
     prefix_view: *const fn (*anyopaque) prefix_ops.PrefixSlot,
 
@@ -146,6 +147,10 @@ pub const PrefillSlot = struct {
 
     pub fn pushToken(self: *const PrefillSlot, tok: u32) void {
         self.push_token(self.raw, tok);
+    }
+
+    pub fn publishConstraintSpan(self: *const PrefillSlot, token_index: u32, byte_offset: u32) void {
+        self.publish_constraint_span(self.raw, token_index, byte_offset);
     }
 
     pub fn markError(self: *const PrefillSlot, name: []const u8) void {
@@ -169,6 +174,7 @@ pub const PrefillSlot = struct {
     }
     fn noopUnary(_: *anyopaque) void {}
     fn noopPushToken(_: *anyopaque, _: u32) void {}
+    fn noopPublishSpan(_: *anyopaque, _: u32, _: u32) void {}
     fn noopMarkError(_: *anyopaque, _: []const u8) void {}
 };
 
@@ -1330,6 +1336,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 installed.next_token_id,
                 slot.eos_token_ids,
             )) |t1| {
+                // A constrained MTP request (per-row grammar masks) carries its payload span on t1: publish it first, as
+                // `emitBlock` does, or a streaming reader passes token 0 without it and holds the whole reply back.
+                if (installed.takeConstraintSpan()) |span| slot.publishConstraintSpan(span.token_index, span.byte_offset);
                 slot.pushToken(t1);
                 slot.handover_token.* = t1;
             }

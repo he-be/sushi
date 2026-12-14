@@ -182,8 +182,9 @@ pub fn takeHandoverEcho(handover_token: *?u32, t: u32) bool {
 }
 
 /// Streams the initial MTP t1 handover token ahead of the first verify round and arms echo deduplication.
-pub fn publishHandover(target: *Target, gen: *const Generator) void {
+pub fn publishHandover(target: *Target, gen: *Generator) void {
     const t1 = handoverToken(gen.specParadigm() == .autoregressive_mtp, gen.completion_tokens, gen.done, gen.next_token_id, target.eos_token_ids) orelse return;
+    emitConstraintBeforeToken(target, gen);
     target.pushToken(t1);
     target.handover_token.* = t1;
 }
@@ -782,6 +783,33 @@ test "token_sink: handoverToken and takeHandoverEcho deduplicate pre-streamed t1
     ht = 42;
     try testing.expect(!takeHandoverEcho(&ht, 43));
     try testing.expectEqual(@as(?u32, null), ht);
+}
+
+test "token_sink: MTP handover t1 carries the constraint payload span ahead of the token" {
+    if (!@import("../arch/drafter.zig").Drafter.has("qwen4")) return;
+    const eos = [_]u32{2};
+    var dummy_trunk = @import("../test_support.zig").testTrunk("qwen4_exp");
+    var gen = testGen(&eos);
+    gen.mtp = generate_mod.MtpHeadRef.of("qwen4", &dummy_trunk);
+    gen.next_token_id = 42;
+    var constraint: decode_constraints.Constraint = .{
+        .grammar = undefined,
+        .token_bytes = undefined,
+        .mask_buf = &.{},
+        .proto = null,
+        .pstate = .{ .phase = .json_body },
+        .pending_span = .{ .token_index = 0, .byte_offset = 0 },
+    };
+    gen.sampling = .{ .constraint = &constraint };
+
+    var fix = SinkFixture{ .allocator = testing.allocator, .eos = &eos };
+    defer fix.deinit();
+    var target = fix.target();
+    publishHandover(&target, &gen);
+    try testing.expectEqual(@as(?rp_mod.ConstraintSpan, null), constraint.pending_span);
+    try testing.expectEqual(@as(usize, 2), fix.events.items.len);
+    try testing.expectEqual(SinkFixture.Event{ .span = .{ .token_index = 0, .byte_offset = 0 } }, fix.events.items[0]);
+    try testing.expectEqual(SinkFixture.Event{ .token = 42 }, fix.events.items[1]);
 }
 
 test "token_sink: plannerOutputClock tracks decode gap between publishes" {
