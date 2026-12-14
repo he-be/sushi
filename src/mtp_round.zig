@@ -1162,23 +1162,46 @@ fn mtpRowGrammarMask(
     const masks = self.drafter_masks.items;
     const view = spec_commit.rowGrammarView(c, self.eos_token_ids);
     const planned = try row_grammar.plan(view, t1, drafts, masks[0 .. (m + 1) * vocab], vocab);
-    // Rows past the plan's cut are never read for a committed token: leave them open.
-    for (planned.rows..rows) |r| {
+    var kept = planned.rows;
+    var masked = planned.masked;
+    // `banned_strings` on top of each kept row, as the serial step applies them after the grammar mask; a draft its
+    // row bans cuts the chunk like a draft the grammar forbids.
+    if (self.sampling.ban) |ban| {
+        if (c.proto != null) if (c.pending_span) |span| ban.enterContentAt(span.token_index);
+        ban.observe(self.generated_ids.items);
+        var off: std.ArrayList(u32) = .empty;
+        defer off.deinit(allocator);
+        var brow = ban.row();
+        ban.rowObserve(&brow, t1);
+        for (0..kept) |r| {
+            const row = masks[r * vocab ..][0..vocab];
+            if (try ban.rowApply(allocator, &brow, row[0..n], &off) > 0) masked = true;
+            if (r + 1 == kept) break;
+            const d = drafts[r];
+            if (!row[d]) {
+                kept = r + 1;
+                break;
+            }
+            ban.rowObserve(&brow, d);
+        }
+    }
+    // Rows past the cut are never read for a committed token: leave them open.
+    for (kept..rows) |r| {
         const row = masks[r * vocab ..][0..vocab];
         @memset(row[0..n], true);
         @memset(row[n..], false);
     }
-    if (planned.masked) {
-        var masked = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(masked);
-        try sampler.applyRowMasks(&masked, verify_logits.*, masks, rows, vocab, s);
+    if (masked) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try sampler.applyRowMasks(&out, verify_logits.*, masks, rows, vocab, s);
         _ = mlx.mlx_array_free(verify_logits.*);
-        verify_logits.* = masked;
+        verify_logits.* = out;
     }
     self.mtp_grammar.rounds += 1;
-    self.mtp_grammar.cut += @intFromBool(planned.rows < m + 1);
+    self.mtp_grammar.cut += @intFromBool(kept < m + 1);
     self.mtp_grammar.mask_ns += timer.read();
-    return @intCast(planned.rows - 1);
+    return @intCast(kept - 1);
 }
 
 /// Feeds a round's committed tokens (`t1` and the accepted drafts) to the live grammar, in order; the pending

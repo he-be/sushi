@@ -18,7 +18,8 @@ pub const Resume = spec_types.Resume;
 /// shift the rows as in an MTP round, and a thinking bound fires between rounds (`thinkBoundTick`), after which the
 /// request decodes serially.
 pub fn eligible(sampling: sampler.SamplingParams) bool {
-    return !mtp_plan.mtpUnsupported(sampling);
+    // Bans ride only an MTP head's per-row masks (`mtp_plan.mtpRefusal`); block drafter rounds do not apply them.
+    return !mtp_plan.mtpUnsupported(sampling) and sampling.ban == null;
 }
 
 pub const Cost = cost_model.SoloCost;

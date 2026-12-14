@@ -291,16 +291,61 @@ pub const State = struct {
     }
 
     fn push(self: *State, b: []const u8) void {
-        const cap = self.tail.len;
-        if (b.len >= cap) {
-            @memcpy(self.tail[0..cap], b[b.len - cap ..]);
-            self.tail_len = cap;
-            return;
+        pushTail(&self.tail, &self.tail_len, b);
+    }
+
+    /// A row of a speculative verify chunk: the content as it would stand after the chunk's tokens before the row,
+    /// moved from the live state (`row`, then `rowObserve` per token) without touching it.
+    pub const Row = struct {
+        tail: [max_word_bytes - 1]u8 = undefined,
+        tail_len: usize = 0,
+        in_think: bool = false,
+    };
+
+    /// The row at the live state: `observe` the committed tokens first.
+    pub fn row(self: *const State) Row {
+        var r: Row = .{ .tail_len = self.tail_len, .in_think = self.in_think };
+        @memcpy(r.tail[0..self.tail_len], self.tail[0..self.tail_len]);
+        return r;
+    }
+
+    /// `observe` for one uncommitted token, on `r`.
+    pub fn rowObserve(self: *const State, r: *Row, id: u32) void {
+        if (!self.content_entered) {
+            if (self.closer_id != null and id == self.closer_id.?) {
+                r.in_think = false;
+                return;
+            }
+            if (self.opener_id != null and id == self.opener_id.?) {
+                r.in_think = true;
+                return;
+            }
         }
-        const keep = @min(self.tail_len, cap - b.len);
-        std.mem.copyForwards(u8, self.tail[0..keep], self.tail[self.tail_len - keep .. self.tail_len]);
-        @memcpy(self.tail[keep .. keep + b.len], b);
-        self.tail_len = keep + b.len;
+        if (r.in_think) return;
+        if (id < self.token_bytes.len) if (self.token_bytes[id]) |b| pushTail(&r.tail, &r.tail_len, b);
+    }
+
+    /// `apply` for row `r`: turns off in `mask` every token that would complete a phrase after the row's content,
+    /// collecting them in `off`. A row left with no token keeps them (as `undo` does for a serial draw) and returns 0.
+    /// The state's counters do not move.
+    pub fn rowApply(self: *const State, allocator: std.mem.Allocator, r: *const Row, mask: []bool, off: *std.ArrayList(u32)) !usize {
+        off.clearRetainingCapacity();
+        if (r.in_think) return 0;
+        try turnOffInto(allocator, mask, self.index.always, off);
+        const tail = r.tail[0..r.tail_len];
+        for (self.index.words, 0..) |w, wi| {
+            for (1..w.len) |k| {
+                if (k > tail.len) break;
+                if (std.mem.endsWith(u8, tail, w[0..k])) try turnOffInto(allocator, mask, self.index.starts[wi][k], off);
+            }
+        }
+        if (off.items.len == 0) return 0;
+        if (std.mem.indexOfScalar(bool, mask, true) == null) {
+            for (off.items) |id| mask[id] = true;
+            off.clearRetainingCapacity();
+            return 0;
+        }
+        return off.items.len;
     }
 
     pub fn tailBytes(self: *const State) []const u8 {
@@ -327,6 +372,14 @@ pub const State = struct {
         return self.flipped.items.len;
     }
 
+    fn turnOffInto(allocator: std.mem.Allocator, mask: []bool, ids: []const u32, off: *std.ArrayList(u32)) !void {
+        for (ids) |id| {
+            if (id >= mask.len or !mask[id]) continue;
+            mask[id] = false;
+            try off.append(allocator, id);
+        }
+    }
+
     fn turnOff(self: *State, allocator: std.mem.Allocator, mask: []bool, ids: []const u32) !void {
         for (ids) |id| {
             if (id >= mask.len or !mask[id]) continue;
@@ -344,6 +397,19 @@ pub const State = struct {
         self.fallbacks += 1;
     }
 };
+
+fn pushTail(tail: *[max_word_bytes - 1]u8, tail_len: *usize, b: []const u8) void {
+    const cap = tail.len;
+    if (b.len >= cap) {
+        @memcpy(tail[0..cap], b[b.len - cap ..]);
+        tail_len.* = cap;
+        return;
+    }
+    const keep = @min(tail_len.*, cap - b.len);
+    std.mem.copyForwards(u8, tail[0..keep], tail[tail_len.* - keep .. tail_len.*]);
+    @memcpy(tail[keep .. keep + b.len], b);
+    tail_len.* = keep + b.len;
+}
 
 // ── Tests ──
 
@@ -410,6 +476,38 @@ test "banned_strings: a phrase split into one token per character is stopped at 
     try testing.expectEqual(@as(usize, 1), try st.apply(testing.allocator, &mask));
     try testing.expect(!mask[3]);
     try testing.expectEqual(@as(usize, 1), st.masked_tokens);
+}
+
+test "banned_strings: a verify row's mask is the one the serial draw builds after the row's tokens, the state stays" {
+    const a = testing.allocator;
+    const vocab = [_]?[]const u8{ "敵", "を", "退", "け", "る", "の", "を退け" };
+    const idx = try Index.build(a, &vocab, &.{"を退け"});
+    var st: State = .{ .index = idx, .token_bytes = &vocab };
+    defer st.deinit(a);
+    var off: std.ArrayList(u32) = .empty;
+    defer off.deinit(a);
+    st.observe(&.{0});
+    // Rows of a chunk [を, 退, け]: row 0 after を, row 1 after を退 (け off), row 2 after を退け.
+    var r = st.row();
+    st.rowObserve(&r, 1);
+    var m0: [vocab.len]bool = @splat(true);
+    try testing.expectEqual(@as(usize, 1), try st.rowApply(a, &r, &m0, &off)); // the whole-phrase token only
+    try testing.expect(m0[3] and !m0[6]);
+    st.rowObserve(&r, 2);
+    var m1: [vocab.len]bool = @splat(true);
+    try testing.expectEqual(@as(usize, 2), try st.rowApply(a, &r, &m1, &off));
+    try testing.expect(!m1[3] and !m1[6] and m1[4]);
+    // The serial draw after the same tokens turns off the same ids; the row left the live state where it was.
+    try testing.expectEqualStrings("敵", st.tailBytes());
+    st.observe(&.{ 0, 1, 2 });
+    var serial: [vocab.len]bool = @splat(true);
+    _ = try st.apply(a, &serial);
+    try testing.expectEqualSlices(bool, &m1, &serial);
+    // A row with no token left keeps them all, as `undo` does.
+    var only: [vocab.len]bool = @splat(false);
+    only[3] = true;
+    try testing.expectEqual(@as(usize, 0), try st.rowApply(a, &r, &only, &off));
+    try testing.expect(only[3]);
 }
 
 test "banned_strings: a character whose UTF-8 bytes straddle two tokens is still stopped" {

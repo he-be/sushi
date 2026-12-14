@@ -1379,10 +1379,23 @@ pub const PrefillJob = struct {
             const first_mask: ?[]const bool = if (mtp_rows) blk: {
                 const c = self.sampling.constraint.?;
                 const view: row_grammar.View = .{ .grammar = c.grammar, .token_bytes = c.token_bytes, .proto = c.proto, .pstate = &c.pstate, .eos_ids = self.eos_token_ids };
-                break :blk switch (try row_grammar.maskFor(view, c.mask_buf)) {
-                    .open => null,
-                    .masked => c.mask_buf,
+                const active = c.mask_buf[0..c.token_bytes.bytes.len];
+                var masked = switch (try row_grammar.maskFor(view, c.mask_buf)) {
+                    .open => o: {
+                        @memset(active, true);
+                        break :o false;
+                    },
+                    .masked => true,
                 };
+                // `banned_strings` on top, as the serial step applies them (`Generator.applyBan`).
+                if (self.sampling.ban) |ban| {
+                    if (c.proto != null) if (c.pending_span) |span| ban.enterContentAt(span.token_index);
+                    var off: std.ArrayList(u32) = .empty;
+                    defer off.deinit(allocator);
+                    const brow = ban.row();
+                    if (try ban.rowApply(allocator, &brow, active, &off) > 0) masked = true;
+                }
+                break :blk if (masked) c.mask_buf else null;
             } else null;
             const sample_lazy = try generate_mod.firstSampleMasked(xfm, logits, self.sampling, first_mask);
             defer _ = mlx.mlx_array_free(sample_lazy);

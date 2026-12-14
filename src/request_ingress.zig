@@ -444,6 +444,10 @@ fn armBan(allocator: std.mem.Allocator, io: std.Io, params: AdmitArmParams, out:
         out.schema_constraint.grammar.dead = true;
         out.schema_constraint_init = true;
         out.ban_only = true;
+        // An MTP head masks its verify rows with the bans alone (the dead grammar leaves every row open).
+        const mtp_rows = request_admission.rowMaskedMtpHead(params.lm);
+        out.schema_constraint.constraint.row_masks = mtp_rows;
+        out.schema_constraint.constraint.row_masks_body_only = mtp_rows;
         out.sampling.constraint = &out.schema_constraint.constraint;
     }
     // Without a protocol the think markers tell the thought from the content.

@@ -181,7 +181,11 @@ pub fn mtpUnsupported(sampling: SamplingParams) bool {
 
 /// Why a request runs without MTP, for the log; null when MTP may run.
 pub fn mtpRefusal(sampling: SamplingParams) ?[]const u8 {
-    if (sampling.ban != null) return "banned strings";
+    if (sampling.ban != null) {
+        // An MTP head that masks its verify rows takes the bans into each row's mask too (`mtp_round.mtpRowGrammarMask`).
+        const c = sampling.constraint orelse return "banned strings";
+        if (!c.row_masks_body_only or !c.rowsDraftable()) return "banned strings";
+    }
     if (sampling.constraint) |c| if (!c.rowsDraftable()) return "grammar-constrained output";
     if (sampling.call_force != null) return "forced tool call";
     return null;
@@ -298,6 +302,15 @@ test "mtpRefusal: an MTP head's body-only row masks speculate in the JSON body, 
     try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
     c.row_masks = false;
     try testing.expectEqualStrings("grammar-constrained output", mtpRefusal(.{ .constraint = &c }).?);
+}
+
+test "mtpRefusal: banned strings ride an MTP head's body-only row masks, and nothing else" {
+    var c = Constraint{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{}, .row_masks = true, .row_masks_body_only = true };
+    var ban: sampler.BanState = undefined;
+    try testing.expect(mtpRefusal(.{ .constraint = &c, .ban = &ban }) == null);
+    try testing.expect(!drafterEligible(.{ .constraint = &c, .ban = &ban }));
+    c.row_masks = false;
+    try testing.expectEqualStrings("banned strings", mtpRefusal(.{ .constraint = &c, .ban = &ban }).?);
 }
 
 test "mtpRefusal: banned strings keep every draft path off, even beside a row-masked constraint" {
