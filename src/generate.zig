@@ -281,6 +281,8 @@ pub const Generator = struct {
     drafter_pending: bool = false,
     /// One verify mask per row (`row_grammar.plan`), reused across rounds.
     drafter_masks: std.ArrayList(bool) = .empty,
+    /// Grammar-constrained MTP rounds (`mtp_round.mtpRowGrammarMask`): rounds, rounds a mask cut, host mask time.
+    mtp_grammar: struct { rounds: u64 = 0, cut: u64 = 0, mask_ns: u64 = 0 } = .{},
     drafter_serial_logged: bool = false,
     drafter_stats: DrafterStats = .{},
     /// Whether adaptive rounds may draft from the context (`mtp_lookup.matchBest`) ahead of the stage block; a test turns it off.
@@ -1171,6 +1173,7 @@ pub const Generator = struct {
         for (self.token_logprobs.items) |lp| lp.deinit(allocator);
         self.token_logprobs.deinit(allocator);
         self.drafter_masks.deinit(allocator);
+        if (self.mtp_grammar.rounds > 0) log.info("  [mtp-grammar] rounds={d} cut={d} mask_ms={d:.2} per round\n", .{ self.mtp_grammar.rounds, self.mtp_grammar.cut, @as(f64, @floatFromInt(self.mtp_grammar.mask_ns)) / 1e6 / @as(f64, @floatFromInt(self.mtp_grammar.rounds)) });
         if (self.prompt_ids_alloc) |a| {
             a.free(self.prompt_ids_owned);
             self.prompt_ids_owned = &.{};
@@ -2569,6 +2572,15 @@ fn sampleRun(xfm: *Trunk, step: sampler.Step) !mlx.mlx_array {
 pub fn firstSample(xfm: *Trunk, logits: mlx.mlx_array, sampling: sampler.SamplingParams) !mlx.mlx_array {
     if (sampler.firstForced(sampling)) |id| return try forcedToken(xfm, id);
     return sampleRun(xfm, sampler.firstStep(xfm, logits, sampling));
+}
+
+/// `firstSample` under a grammar mask (`mask` null: every token legal), for a constrained request whose MTP rounds
+/// verify under per-row masks (`mtp_round.mtpRowGrammar`).
+pub fn firstSampleMasked(xfm: *Trunk, logits: mlx.mlx_array, sampling: sampler.SamplingParams, mask: ?[]const bool) !mlx.mlx_array {
+    if (sampler.firstForced(sampling)) |id| return try forcedToken(xfm, id);
+    var step = sampler.firstStep(xfm, logits, sampling);
+    step.grammar = mask;
+    return sampleRun(xfm, step);
 }
 
 /// First-token sampling outside Cooler sample plans (used by standalone tests).

@@ -27,12 +27,16 @@ pub const Constraint = struct {
     pending_span: ?rp_mod.ConstraintSpan = null,
     /// The loaded model's drafter verifies rows under per-row masks (`row_grammar`), so this request may speculate.
     row_masks: bool = false,
+    /// The rows are masked only inside the JSON body (the autoregressive MTP head's rounds): a request whose
+    /// reasoning protocol still has to cross into the body decodes serially.
+    row_masks_body_only: bool = false,
 
     /// Whether drafter rounds can serve this constraint: the protocol never reaches a channel header or an opener
     /// choice.
     pub fn rowsDraftable(self: *const Constraint) bool {
         if (!self.row_masks) return false;
         const proto = self.proto orelse return true;
+        if (self.row_masks_body_only) return proto.header_len == 0 and self.pstate.phase == .json_body and !self.pstate.recovering;
         return proto.header_len == 0 and (self.pstate.phase == .reasoning or self.pstate.phase == .json_body);
     }
 
@@ -515,6 +519,17 @@ test "SchemaConstraint: initFromValue wires self-referential Constraint and defe
     try testing.expectEqual(&proto, sc.constraint.proto.?);
     try testing.expectEqual(rp_mod.Phase.json_body, sc.constraint.pstate.phase);
     try testing.expectEqual(@as(usize, 0), sc.constraint.pending_span.?.token_index);
+    try testing.expect(sc.constraint.rowsDraftable());
+
+    // An MTP head masks rows only inside the JSON body: a reasoning phase, a header or a recovery stays serial.
+    sc.constraint.row_masks_body_only = true;
+    try testing.expect(sc.constraint.rowsDraftable());
+    sc.constraint.pstate.recovering = true;
+    try testing.expect(!sc.constraint.rowsDraftable());
+    sc.constraint.pstate.recovering = false;
+    sc.constraint.pstate.phase = .reasoning;
+    try testing.expect(!sc.constraint.rowsDraftable());
+    sc.constraint.proto = null;
     try testing.expect(sc.constraint.rowsDraftable());
 }
 

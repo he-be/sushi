@@ -287,6 +287,19 @@ test "mtpRefusal: a constraint speculates only where the drafter verifies rows u
     try testing.expect(mtpRefusal(.{ .constraint = &c }) != null);
 }
 
+test "mtpRefusal: an MTP head's body-only row masks speculate in the JSON body, never in the reasoning" {
+    var c = Constraint{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{}, .row_masks = true, .row_masks_body_only = true };
+    try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
+    var proto = rp_mod.Protocol{};
+    c.proto = &proto;
+    c.pstate = .{ .phase = .reasoning };
+    try testing.expectEqualStrings("grammar-constrained output", mtpRefusal(.{ .constraint = &c }).?);
+    c.pstate = .{ .phase = .json_body };
+    try testing.expect(mtpRefusal(.{ .constraint = &c }) == null);
+    c.row_masks = false;
+    try testing.expectEqualStrings("grammar-constrained output", mtpRefusal(.{ .constraint = &c }).?);
+}
+
 test "mtpRefusal: banned strings keep every draft path off, even beside a row-masked constraint" {
     var c = Constraint{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{}, .row_masks = true };
     var ban: sampler.BanState = undefined;

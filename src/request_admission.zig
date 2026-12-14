@@ -125,6 +125,15 @@ pub fn rowMaskedDrafter(lm: *LoadedModel) bool {
     return if (lm.mtp) |head| head.usesDrafterRounds() else false;
 }
 
+/// An autoregressive MTP head (Qwen4) verifies its rounds under per-row grammar masks inside the JSON body
+/// (`mtp_round.mtpRowGrammar`). `SUSHI_MTP_GRAMMAR=0` keeps such requests serial.
+pub fn rowMaskedMtpHead(lm: *LoadedModel) bool {
+    const head = lm.mtp orelse return false;
+    if (head.usesDrafterRounds() or head.kind() != .mtp) return false;
+    if (std.c.getenv("SUSHI_MTP_GRAMMAR")) |p| if (std.mem.eql(u8, std.mem.span(p), "0")) return false;
+    return true;
+}
+
 /// `--max-mtp-ctx` admission: MTP is refused past the operator's context ceiling.
 pub fn admitMtpForCtx(enable_mtp: bool, prompt_tokens: usize) bool {
     if (!enable_mtp) return false;

@@ -29,6 +29,7 @@ const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const registry = @import("arch/registry.zig");
 const generate_mod = @import("generate.zig");
+const row_grammar = @import("text/row_grammar.zig");
 
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -1308,7 +1309,10 @@ pub const PrefillJob = struct {
         // Constrained generation skips the lazy first-sample fast path: we cannot
         // sample the first token until we have applied the grammar mask, and we
         // cannot pipeline because grammar advancement depends on the realized id.
-        if (self.sampling.constraint != null) {
+        // An MTP head verifies its rounds under per-row masks inside the JSON body: the constraint rides the MTP
+        // path below, whose first token is sampled under the live mask.
+        const mtp_rows = if (self.sampling.constraint) |c| self.mtp_active and self.mtp_cache != null and c.row_masks_body_only and c.rowsDraftable() else false;
+        if (self.sampling.constraint != null and !mtp_rows) {
             // Grammar-constrained requests never speculate; release the MTP
             // history cache / DFlash context if dispatch enabled them anyway.
             if (self.mtp_cache) |*mc| {
@@ -1372,7 +1376,15 @@ pub const PrefillJob = struct {
         // pre-forward path below would over-advance the cache and corrupt
         // every verify forward.
         if (self.sampling.call_force == null and (self.mtp_active or self.dflash_active)) {
-            const sample_lazy = try generate_mod.firstSample(xfm, logits, self.sampling);
+            const first_mask: ?[]const bool = if (mtp_rows) blk: {
+                const c = self.sampling.constraint.?;
+                const view: row_grammar.View = .{ .grammar = c.grammar, .token_bytes = c.token_bytes, .proto = c.proto, .pstate = &c.pstate, .eos_ids = self.eos_token_ids };
+                break :blk switch (try row_grammar.maskFor(view, c.mask_buf)) {
+                    .open => null,
+                    .masked => c.mask_buf,
+                };
+            } else null;
+            const sample_lazy = try generate_mod.firstSampleMasked(xfm, logits, self.sampling, first_mask);
             defer _ = mlx.mlx_array_free(sample_lazy);
             _ = mlx.mlx_array_free(logits);
             held = .{ .ctx = null };
@@ -1443,6 +1455,9 @@ pub const PrefillJob = struct {
             self.mtp_cache = null; // ownership transferred to the Generator
             self.dflash_ctx = null; // ownership transferred to the Generator
             native_window = null;
+            // t1 is sampled under the live mask but not yet fed to the grammar: a serial step takes it as pending.
+            gen.drafter_pending = mtp_rows;
+            if (mtp_rows) log.info("[grammar] MTP verifies under per-row grammar masks\n", .{});
             // `pending` left empty — the lazy pipeline is
             // skipped under drafter / MTP. The speculative `next*` paths
             // drive every subsequent step with predictable cache offset.

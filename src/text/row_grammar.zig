@@ -220,6 +220,49 @@ test "plan: each row takes the mask serial decode builds after the drafts before
     try testing.expect(masks[Fixture.open_brace] and !masks[Fixture.quote]);
 }
 
+/// The verdict an MTP round reaches on masked rows: `picks[r]` is the target's token at row r (drawn under row r's
+/// mask), drafts are accepted while they match it, and the pick at the first mismatch is the pending token.
+fn mtpVerdict(picks: []const u32, drafts: []const u32, row_cap: usize) struct { accepted: usize, pending: u32 } {
+    var a: usize = 0;
+    while (a < @min(drafts.len, row_cap) and picks[a] == drafts[a]) a += 1;
+    return .{ .accepted = a, .pending = picks[a] };
+}
+
+test "MTP rounds: masked rows, the commit of t1 and the accepted drafts, and the pending token walk the serial path" {
+    var fx: Fixture = undefined;
+    try fx.init(.json_body);
+    defer fx.deinit();
+    fx.proto.header_len = 0;
+    var masks: [6 * Fixture.words.len]bool = undefined;
+    const n = Fixture.words.len;
+    // Round 1: t1 = `{` (sampled under the live mask), drafts `"` then prose the grammar forbids, then more.
+    const d1 = [_]u32{ Fixture.quote, Fixture.prose, Fixture.key_a };
+    const p1 = try run(&fx, Fixture.open_brace, &d1, &masks);
+    try testing.expectEqual(@as(usize, 2), p1.rows); // the plan cuts at the prose draft
+    try testing.expect(!rowOf(&masks, 1)[Fixture.prose]); // row 1 forbids it: its p is 0 on the masked logits
+    // The target (drawn on the masked rows) agrees on `"`, then picks `a`: one accepted draft, `a` pending.
+    const picks1 = [_]u32{ Fixture.quote, Fixture.key_a };
+    const v1 = mtpVerdict(&picks1, &d1, p1.rows - 1);
+    try testing.expectEqual(@as(usize, 1), v1.accepted);
+    try testing.expect(rowOf(&masks, v1.accepted)[v1.pending]);
+    // Commit t1 and the accepted draft to the live state; the rejected tail never touched it.
+    _ = try advance(fx.view(), Fixture.open_brace);
+    for (d1[0..v1.accepted]) |d| _ = try advance(fx.view(), d);
+    // Round 2 from the pending `a`: every draft stands, EOS last once the object is complete.
+    const d2 = [_]u32{ Fixture.quote, Fixture.colon, Fixture.yes, Fixture.close_brace, Fixture.eos };
+    const p2 = try run(&fx, v1.pending, &d2, &masks);
+    try testing.expectEqual(@as(usize, 6), p2.rows);
+    const picks2 = [_]u32{ Fixture.quote, Fixture.colon, Fixture.yes, Fixture.close_brace, Fixture.eos, Fixture.eos };
+    const v2 = mtpVerdict(&picks2, &d2, p2.rows - 1);
+    try testing.expectEqual(@as(usize, 5), v2.accepted);
+    _ = try advance(fx.view(), v1.pending);
+    for (d2[0..4]) |d| _ = try advance(fx.view(), d);
+    try testing.expect(fx.grammar.isComplete());
+    // The live mask now is the one serial decode builds after `{"a":true}`: EOS only.
+    try testing.expect((try maskFor(fx.view(), masks[0..n])) == .masked);
+    try testing.expect(masks[Fixture.eos] and !masks[Fixture.quote] and !masks[Fixture.close_brace]);
+}
+
 test "plan: the first draft its row forbids is dropped with every draft after it" {
     var fx: Fixture = undefined;
     try fx.init(.json_body);

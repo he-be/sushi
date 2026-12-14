@@ -565,7 +565,9 @@ pub fn admitAndArm(
                     out.schema_constraint.deferWithProtocol(proto);
                     deferred = proto.startState().phase != .json_body;
                 }
-                out.schema_constraint.constraint.row_masks = request_admission.rowMaskedDrafter(params.lm);
+                const mtp_rows = request_admission.rowMaskedMtpHead(params.lm);
+                out.schema_constraint.constraint.row_masks = request_admission.rowMaskedDrafter(params.lm) or mtp_rows;
+                out.schema_constraint.constraint.row_masks_body_only = mtp_rows;
                 out.sampling.constraint = &out.schema_constraint.constraint;
                 if (deferred) {
                     log.info("[grammar] deferring JSON schema until the reasoning boundary (vocab={d}, mask={d}b)\n", .{ tb.bytes.len, out.schema_constraint.mask_buf.len });

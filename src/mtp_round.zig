@@ -17,6 +17,8 @@ const round_cost = @import("round_cost.zig");
 const sampler = @import("sampler.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
+const row_grammar = @import("text/row_grammar.zig");
+const decode_constraints = @import("text/decode_constraints.zig");
 const CommittedArgmax = spec_types.CommittedArgmax;
 const DrafterStepResult = Generator.DrafterStepResult;
 const ForwardCtx = model_handle.ForwardCtx;
@@ -1122,6 +1124,84 @@ pub fn mtpFullAccept(accepted: u32, m: u32, verify_len: u32) bool {
     return accepted == m and verify_len == 1 + m;
 }
 
+// ── Grammar-constrained MTP rounds (per-row masks) ──
+// A constrained request speculates when its constraint is masked per row (`Constraint.row_masks_body_only`):
+// `t1` was sampled under the live mask (prefill or the previous round's verdict), the drafts are the head's
+// unmasked proposals, and every verify row r takes the mask serial decode builds after `t1, d1 .. dr`
+// (`row_grammar.plan`, on a scratch copy of the grammar). The verdict then runs on the masked logits, so the
+// correction / bonus token is drawn from the masked target exactly as a serial step draws it, and a draft its
+// row forbids has p = 0 and is never accepted. The live grammar moves only on committed tokens
+// (`mtpRowGrammarCommit`); the rejected tail never touched it, so there is nothing to roll back.
+
+/// Stride-`vocab` row masks for `rows` verify rows (`Generator.drafter_masks`), `t1` and `drafts` on the host.
+/// Returns how many drafts may be accepted; masks `verify_logits` in place when any row forbids a token.
+fn mtpRowGrammarMask(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    c: *decode_constraints.Constraint,
+    verify_logits: *mlx.mlx_array,
+    t1: u32,
+    draft_arrs: []const mlx.mlx_array,
+    drafts: []u32,
+    rows: u32,
+) !u32 {
+    const s = self.xfm.s;
+    const m = draft_arrs.len;
+    var timer = io_util.Stopwatch.init(self.timer.io);
+    for (draft_arrs, 0..) |arr, idx| {
+        try mlx.check(mlx.mlx_array_eval(arr));
+        var v: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&v, arr));
+        drafts[idx] = @intCast(v);
+    }
+    const shape = mlx.getShape(verify_logits.*);
+    const vocab: usize = @intCast(shape[shape.len - 1]);
+    const n = c.token_bytes.bytes.len;
+    if (n > vocab or rows < 1 + m) return error.SpecDecodeUnsupported;
+    try self.drafter_masks.resize(allocator, @as(usize, rows) * vocab);
+    const masks = self.drafter_masks.items;
+    const view = spec_commit.rowGrammarView(c, self.eos_token_ids);
+    const planned = try row_grammar.plan(view, t1, drafts, masks[0 .. (m + 1) * vocab], vocab);
+    // Rows past the plan's cut are never read for a committed token: leave them open.
+    for (planned.rows..rows) |r| {
+        const row = masks[r * vocab ..][0..vocab];
+        @memset(row[0..n], true);
+        @memset(row[n..], false);
+    }
+    if (planned.masked) {
+        var masked = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(masked);
+        try sampler.applyRowMasks(&masked, verify_logits.*, masks, rows, vocab, s);
+        _ = mlx.mlx_array_free(verify_logits.*);
+        verify_logits.* = masked;
+    }
+    self.mtp_grammar.rounds += 1;
+    self.mtp_grammar.cut += @intFromBool(planned.rows < m + 1);
+    self.mtp_grammar.mask_ns += timer.read();
+    return @intCast(planned.rows - 1);
+}
+
+/// Feeds a round's committed tokens (`t1` and the accepted drafts) to the live grammar, in order; the pending
+/// successor stays out until the next round commits it (`drafter_pending` for a serial step that takes it).
+fn mtpRowGrammarCommit(self: *Generator, c: *decode_constraints.Constraint, tokens: []const u32) !void {
+    const base = self.generated_ids.items.len;
+    for (tokens, 0..) |t, i| try self.drafterObserve(c, base + i, t);
+    self.drafter_pending = true;
+}
+
+/// A constrained MTP request that reaches a serial block decodes serially for the rest of the request.
+fn mtpRowGrammarGoSerial(self: *Generator) void {
+    if (!self.spec_disabled_runtime) {
+        const why: []const u8 = if (self.mtp_serial_left > 0) "serial probe" else if (self.mtp_serial_exit != .none) "serial exit" else "spec disabled";
+        log.info("  [mtp] grammar: {s} -> serial for the rest of the request (round {d})\n", .{ why, self.mtp_grammar.rounds });
+    }
+    self.mtp_serial_left = 0;
+    self.mtp_serial_exit = .none;
+    self.spec_disabled_runtime = true;
+    if (self.spec_disable_reason == .none) self.spec_disable_reason = .acceptance;
+    self.drafter_pending = true;
+}
+
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     var st = switch (try mtpRoundBegin(self, allocator)) {
         .done => |r| return r,
@@ -1161,7 +1241,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
 
     // Adaptive serial re-entry: sticky, except when the request crossed into a different KV
     // bucket. `--max-mtp-ctx` (`.max_ctx`) never re-enters.
-    if (self.spec_disabled_runtime and self.spec_disable_reason == .adaptive and
+    if (self.spec_disabled_runtime and self.spec_disable_reason == .adaptive and self.sampling.constraint == null and
         mtpAdaptiveSerialEnabled() and mtp_policy.mtpAdaptiveHeadMayResume(self))
     {
         const prev_bucket = self.mtp_adaptive.bucket;
@@ -1201,6 +1281,9 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
 
     // Serial block: the runtime-disabled fallback, the bounded probe, or the ramp back.
     if (self.spec_disabled_runtime or self.mtp_serial_left > 0 or self.mtp_serial_exit != .none) {
+        // Under a grammar the ramp back (drain + capture) samples without the mask, so the block is the rest of
+        // the request: the serial constrained step takes the pending token (`drafter_pending`) from here.
+        if (self.sampling.constraint != null) mtpRowGrammarGoSerial(self);
         try mtpDetachHead(self, allocator, mtpSerialMayResume(self));
         mtp_policy.mtpMaybeReleaseModuleHead(self);
         return .{ .done = try mtpSerialTick(self, allocator) };
@@ -1927,6 +2010,13 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     // realizes the whole round. The old per-draft probAt()/sampleResidual()
     // calls cost one GPU round-trip sync EACH — 3-5 syncs per round that
     // stalled the pipeline for milliseconds while the GPU sat idle.
+    // Under a grammar every verify row takes the mask serial decode would build after `t1` and the drafts before
+    // it; the drafts a mask forbids (and every draft after) are out of the verdict.
+    var row_cap: u32 = m;
+    if (self.sampling.constraint) |c| {
+        if (st.corr.ctx != null or st.verify_argmax.present()) return error.SpecDecodeUnsupported;
+        row_cap = try mtpRowGrammarMask(self, allocator, c, &verify_logits, t1, draft_arrs[0..m], drafts[0..m], st.verify_len);
+    }
     const stochastic = !sampler.isGreedyTemperature(self.sampling.temperature);
     // By position, a sampled row's verdict reads the target's draws as a greedy row's reads its argmax.
     const by_draws = stochastic and mtp_policy.mtpDrawsAtPositions(self);
@@ -2049,7 +2139,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     if (by_draws) {
         try mlx.check(mlx.mlx_array_eval(corr_batch));
         const d = mlx.mlx_array_data_int32(corr_batch) orelse return error.MlxArrayDataNull;
-        accepted = mtpGreedyVerdict(d[0 .. 1 + m], drafts[0..m], self.completion_tokens, self.max_tokens).accepted;
+        accepted = mtpGreedyVerdict(d[0 .. 1 + m], drafts[0..row_cap], self.completion_tokens, self.max_tokens).accepted;
     } else if (stochastic) {
         // Sharp drafts: full Leviathan ratio min(1, p/q) against the
         // proposal's own density. Greedy-forced drafts keep the exact
@@ -2064,16 +2154,16 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             const q_ptr = mlx.mlx_array_data_float32(accept_q_vec) orelse {
                 return error.MlxArrayDataNull;
             };
-            q_data = q_ptr[0..m];
+            q_data = q_ptr[0..row_cap];
         }
-        accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, &self.prng);
+        accepted = mtp_acceptance.exactPrefix(p_data[0..row_cap], q_data, &self.prng);
         accepted = mtp_plan.capAcceptedForTokenBudget(
             accepted,
             self.completion_tokens,
             self.max_tokens,
         );
     } else {
-        const verdict = try mtpAcceptRowGreedy(verify_argmax, st.verify_len, drafts[0..m], self.completion_tokens, self.max_tokens);
+        const verdict = try mtpAcceptRowGreedy(verify_argmax, st.verify_len, drafts[0..row_cap], self.completion_tokens, self.max_tokens);
         accepted = verdict.accepted;
         greedy_next_pending = verdict.next_pending;
     }
@@ -2179,6 +2269,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         tokens[0] = t1;
         for (drafts[0..m], 0..) |d, idx| tokens[1 + idx] = d;
 
+        if (self.sampling.constraint) |c| try mtpRowGrammarCommit(self, c, tokens);
         try self.generated_ids.append(allocator, t1);
         for (drafts[0..m]) |d| try self.generated_ids.append(allocator, d);
 
@@ -2316,6 +2407,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     tokens[0] = t1;
     for (drafts[0..accepted], 0..) |d, idx| tokens[1 + idx] = d;
 
+    if (self.sampling.constraint) |c| try mtpRowGrammarCommit(self, c, tokens);
     try self.generated_ids.append(allocator, t1);
     for (drafts[0..accepted]) |d| try self.generated_ids.append(allocator, d);
 
